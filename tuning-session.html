@@ -417,6 +417,10 @@ const STEPS = [
    desc:'Solo each driver in PC-Tool and click "Tune this driver" (measures + matches EQ). Do Levels first. Time alignment comes AFTER this step — minimum-phase EQ shifts each driver\'s phase, so aligning afterwards gives the most accurate crossover phase.',
    type:'eq'},
 
+  {id:'timealign', label:'Time alignment', phase:'TIME ALIGN', channel:null,
+   desc:'Measure (or estimate) each driver\'s distance to your ear and let the app compute + write the delays. Simple geometry, not an acoustic measurement — no mic or capture needed. Comes after EQ so time alignment doesn\'t get re-measured against a system that\'s about to change.',
+   type:'timealign'},
+
   {id:'sum', label:'System sum', phase:'VERIFY', channel:null,
    desc:'Unmute all channels in PC-Tool. Take a full-system measurement. Check the hand-off regions — sub/midbass at 80 Hz, midbass/tweeter at 2.4 kHz.',
    type:'verify'},
@@ -977,6 +981,8 @@ const ST = {
   _devices: null,       // cached /sd/devices list (not persisted)
   channelMap: null,     // null = use DEFAULT_CHANNEL_MAP (stock P SIX 8-ch layout); set via the Setup step's Channel mapping panel to adapt to a different DSP/wiring
   combinedPairs: null,  // null = use DEFAULT_COMBINED_PAIRS; edited alongside channelMap
+  taDistances: {},      // on -> distance to ear (cm), Time alignment step
+  taApplied: false,     // true once computed delays have been written to the loaded .afpx
 };
 rebuildChannelConfig(); // populate CH_NAMES/EQ_CHANNELS/etc. from the default map before first render
 
@@ -1029,6 +1035,8 @@ function saveSession(){
       verifyEqLoaded: ST.verifyEqLoaded,
       channelMap: ST.channelMap,
       combinedPairs: ST.combinedPairs,
+      taDistances: ST.taDistances,
+      taApplied: ST.taApplied,
       savedAt: Date.now(),
     }));
   }catch(e){
@@ -1092,6 +1100,8 @@ function loadSessionFromStorage(){
     if(typeof d.exclusive==='boolean') ST.exclusive=d.exclusive;
     if(typeof d.matcherStrategy==='string') ST.matcherStrategy=d.matcherStrategy;
     if(typeof d.verifyEqLoaded==='boolean') ST.verifyEqLoaded=d.verifyEqLoaded;
+    if(d.taDistances) ST.taDistances=d.taDistances;
+    if(typeof d.taApplied==='boolean') ST.taApplied=d.taApplied;
     toast('Restored saved session from '+new Date(d.savedAt||Date.now()).toLocaleString(),'ok');
   }catch(e){ /* corrupted -- ignore and start fresh */ }
 }
@@ -1110,6 +1120,8 @@ function clearSession(){
   ST.channelMap = null;
   ST.combinedPairs = null;
   rebuildChannelConfig();
+  ST.taDistances = {};
+  ST.taApplied = false;
   ST.stepState = Object.fromEntries([...STEPS,...EQ_CHANNELS].map(s=>[s.id,defaultChannelState()]));
   ST.xml = null;
   ST.xmlHeader = null;
@@ -1188,6 +1200,8 @@ function exportSessionHtml(){
     targetName: ST.targetName,
     channelMap: ST.channelMap,
     combinedPairs: ST.combinedPairs,
+    taDistances: ST.taDistances,
+    taApplied: ST.taApplied,
     savedAt: Date.now(),
   };
   const json=JSON.stringify(data).replace(/</g,'\\u003c');
@@ -1260,6 +1274,8 @@ function loadEmbeddedSession(){
     if(typeof d.mmmExternal==='boolean') ST.mmmExternal=d.mmmExternal;
     if(typeof d.levelToTarget==='boolean') ST.levelToTarget=d.levelToTarget;
     if(typeof d.verifyEqLoaded==='boolean') ST.verifyEqLoaded=d.verifyEqLoaded;
+    if(d.taDistances) ST.taDistances=d.taDistances;
+    if(typeof d.taApplied==='boolean') ST.taApplied=d.taApplied;
     saveSession();
     toast('Loaded saved tuning session from '+new Date(d.savedAt||Date.now()).toLocaleString(),'ok');
     return true;
@@ -1331,6 +1347,9 @@ function stepIsDone(step){
   if(step.type==='verify'){
     return (ST.stepState['sum']||{}).status==='done';
   }
+  if(step.type==='timealign'){
+    return !!ST.taApplied;
+  }
   return (ST.stepState[step.id]||{}).status==='done';
 }
 
@@ -1365,6 +1384,9 @@ function renderRail(){
       statusTxt=isDone?'✓ Done':n?`${n}/${LEVEL_CHANNELS.length}`:'';
     } else if(step.type==='verify'){
       statusTxt=isDone?'✓ Done':ST.stepState['sum']?.status==='running'?'⟳ Measuring':'';
+    } else if(step.type==='timealign'){
+      const n=Object.keys(ST.taDistances||{}).length;
+      statusTxt=isDone?'✓ Applied':n?`${n}/${Object.keys(CH_NAMES).length} entered`:'';
     }
     node.innerHTML=`<div class="sn-dot"></div><div class="sn-info"><div class="sn-ch">${chLabel}</div><div class="sn-name">${step.label}</div><div class="sn-status" style="color:${isDone?'var(--grn)':'var(--ink3)'}">${statusTxt}</div></div>`;
     // Steps are freely clickable in any order — the recommended order is shown as
@@ -1397,7 +1419,7 @@ function renderStep(i){
   const ss=ST.stepState[step.id];
   // Progress is counted over the canonical work items: the non-channel steps plus
   // each EQ channel (which live in stepState but not in STEPS).
-  const progIds=['setup','levels',...EQ_CHANNELS.map(c=>c.id),'sum'];
+  const progIds=['setup','levels',...EQ_CHANNELS.map(c=>c.id),'timealign','sum'];
   const total=progIds.length;
   const done=progIds.filter(id=>{
     const eqCh=EQ_CHANNELS.find(c=>c.id===id);
@@ -1420,6 +1442,7 @@ function renderStep(i){
   if(step.type==='setup') renderSetupStep();
   else if(step.type==='levels') renderLevelStep();
   else if(step.type==='eq') renderEqStep();
+  else if(step.type==='timealign') renderTimeAlignStep();
   else if(step.type==='verify') renderVerifyStep();
   else document.getElementById('stepBody').innerHTML='<div class="note warn">Unknown step type.</div>';
   renderStepFooter(i);
@@ -2717,6 +2740,147 @@ function renderHardwarePanel(mode='full', stepType){
       ${step!=='setup'&&!hw.ok?`<div class="note warn" style="margin-top:8px;font-size:11px">${step==='verify'?'Load both cals on Setup; need 90° cal, UMIK input'+(extMmm?' (external pink).':', and output device.'):extMmm&&step==='levels'?'Load both cals on Setup; need 0° cal and UMIK input.':extMmm?'Load both cals on Setup; need 90° cal and UMIK input.':step==='eq'?'Load both cals on Setup; need 90° cal, both devices, and target curve.':'Load both cals on Setup and pick devices.'}</div>`:''}
     </div>
   </div>`;
+}
+
+// ── TIME ALIGNMENT (distance-based) ─────────────────────────────────────────
+// Simple geometry, not an acoustic measurement: you supply each driver's
+// distance to your ear (tape measure or estimate), the app converts the
+// spread into delays and writes them to the .afpx. No mic capture, no
+// repeatability problems -- deliberately re-added in this simpler form after
+// an earlier acoustic chirp-based version proved unreliable and was removed;
+// this one has no measurement step to be unreliable.
+const SPEED_OF_SOUND_CM_PER_MS = 34.3; // 343 m/s
+function readCurrentDelayMs(on){
+  if(!ST.xml) return null;
+  try{
+    const doc = new DOMParser().parseFromString(ST.xml,'text/xml');
+    const oc = doc.querySelector(`OC[ON="${on}"]`);
+    const t = oc?.querySelector('T');
+    const v = t?.getAttribute('T');
+    if(v===null||v===undefined||v==='') return null;
+    return parseFloat(v)/100;
+  }catch(_){ return null; }
+}
+function taChannels(){ return Object.keys(CH_NAMES).map(Number).sort((a,b)=>a-b); }
+function applyTimeAlignment(){
+  if(!ST.xml){toast('Load .afpx first','err');return;}
+  const dists = ST.taDistances||{};
+  const chans = taChannels();
+  if(chans.some(on=>dists[on]==null||isNaN(dists[on]))){toast('Enter a distance for every channel first','err');return;}
+  const maxDist = Math.max(...chans.map(on=>dists[on]));
+  try{
+    const doc = new DOMParser().parseFromString(ST.xml,'text/xml');
+    let applied=0;
+    chans.forEach(on=>{
+      const oc = doc.querySelector(`OC[ON="${on}"]`);
+      const t = oc?.querySelector('T');
+      if(!t) return;
+      const delayMs = (maxDist - dists[on]) / SPEED_OF_SOUND_CM_PER_MS;
+      t.setAttribute('T', String(Math.round(delayMs*100)));
+      applied++;
+    });
+    commitXml(doc);
+    ST.taApplied = true;
+    saveSession();
+    renderRail();
+    renderStep(ST.currentStep);
+    toast(`Wrote delays to ${applied} channels — verify against PC-Tool's Time/Distance tab before listening`,'ok');
+  }catch(e){ toast('Time alignment failed: '+e.message,'err'); }
+}
+function setTaDistance(on, val){
+  const n = parseFloat(val);
+  if(val===''||isNaN(n)) delete ST.taDistances[on];
+  else ST.taDistances[on]=n;
+  saveSession();
+  renderTimeAlignStep();
+}
+function clearTimeAlignment(){
+  if(!confirm('Clear all entered distances? This does not undo delays already written to the .afpx.')) return;
+  ST.taDistances={};
+  ST.taApplied=false;
+  saveSession();
+  renderTimeAlignStep();
+}
+function renderTimeAlignStep(){
+  const dists = ST.taDistances||{};
+  const chans = taChannels();
+  const allEntered = chans.length>0 && chans.every(on=>dists[on]!=null && !isNaN(dists[on]));
+  const maxDist = allEntered ? Math.max(...chans.map(on=>dists[on])) : null;
+
+  // Group rows by role (dynamic -- works for any channel map, not just the
+  // stock 8-channel tweeter/midbass/rear/sub layout).
+  const roleOrder=['tweeter','midbass','rear','sub'];
+  const roleLabel={tweeter:'Tweeters', midbass:'Midbass', rear:'Rear fill', sub:'Subwoofer(s)'};
+  const seenRoles=[...new Set(chans.map(on=>CH_ROLE[on]||'other'))];
+  const groups = roleOrder.filter(r=>seenRoles.includes(r)).concat(seenRoles.filter(r=>!roleOrder.includes(r)))
+    .map(role=>({label:roleLabel[role]||role, ons:chans.filter(on=>(CH_ROLE[on]||'other')===role)}));
+
+  const rows = groups.map(g=>`
+  <div style="margin-bottom:6px">
+    <div style="font-family:'IBM Plex Mono';font-size:9px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink3);margin:10px 0 4px">${g.label}</div>
+    ${g.ons.map(on=>{
+      const d = dists[on];
+      const curMs = readCurrentDelayMs(on);
+      const newMs = (allEntered && d!=null) ? (maxDist-d)/SPEED_OF_SOUND_CM_PER_MS : null;
+      return `<div style="display:grid;grid-template-columns:140px 1fr 100px 100px;gap:10px;align-items:center;padding:5px 0;border-bottom:1px solid var(--line)">
+      <div style="font-family:'IBM Plex Mono';font-size:11px;color:var(--ink2)">${CH_NAMES[on]}<br><span style="color:var(--ink3);font-size:9px">${AMP_NAMES[on]||''}</span></div>
+      <input type="number" step="0.5" min="0" placeholder="distance (cm)" value="${d!=null?d:''}"
+        oninput="setTaDistance(${on},this.value)"
+        style="width:100%;font-family:'IBM Plex Mono';font-size:11px;background:var(--bg2);border:1px solid var(--line);border-radius:5px;padding:6px 8px;color:var(--ink1)">
+      <div style="font-family:'IBM Plex Mono';font-size:10px;color:var(--ink3)">now: ${curMs!=null?curMs.toFixed(2)+' ms':'—'}</div>
+      <div style="font-family:'IBM Plex Mono';font-size:10px;color:${newMs!=null?'var(--grn)':'var(--ink3)'}">${newMs!=null?'→ '+newMs.toFixed(2)+' ms':'—'}</div>
+    </div>`;
+    }).join('')}
+  </div>`).join('');
+
+  document.getElementById('stepBody').innerHTML=`
+<div class="step-main" style="max-width:900px">
+
+  <div class="inst-card" style="margin-bottom:12px">
+    <div class="inst-hdr"><div class="inst-num">📐</div><div class="inst-title-txt">How to use time alignment</div></div>
+    <div class="inst-body">
+      <div class="indent">
+        <b>1. Sit in your normal driving position</b> and find the centre of your head/ear position — this is your reference point for every measurement below.<br>
+        <b>2. Measure the straight-line distance</b> from each driver's cone (or dome, for a tweeter) to that point, in centimetres. A cloth tape measure or a piece of string laid along the path works fine — you want a straight line through the air, not along the dash/door panel.<br>
+        <b>3. Enter each distance</b> in the table below. Don't have a driver measured yet? Leave it blank — the app tells you what's missing.<br>
+        <b>4. Once every channel has a number</b>, the app finds the <em>farthest</em> driver (usually a rear or a distant tweeter) and treats it as the 0 ms reference. Every closer driver gets delayed by exactly the time sound takes to cover the difference, so all drivers' output arrives at your ear at the same instant.<br>
+        <b>5. Click "Apply time alignment to .afpx"</b> — this writes the computed delay into each channel's delay slot. Nothing is sent to the DSP directly; you still need to <b>Export .afpx</b> and reload it in PC-Tool.<br>
+        <b>6. Verify in PC-Tool</b> before listening at volume: open the Time/Distance tab and confirm the delay values shown there look sane for your car's geometry. This app infers the raw file's delay units from analysis, not official documentation — a sanity check costs nothing and catches a bad write before it reaches your ears.
+      </div>
+      <div class="indent" style="margin-top:8px;color:var(--amber)">
+        This is a straight geometric calculation, not an acoustic measurement — no microphone, no capture, nothing that can be "noisy" or non-repeatable. Its accuracy is only as good as your tape measure and how precisely you can find your own ear position, which is usually good enough to get very close, with fine adjustment by ear or with PC-Tool's own tools after.
+      </div>
+    </div>
+  </div>
+
+  <div class="ref-banner">
+    <strong>How it works:</strong> The farthest driver becomes the 0 ms reference; every other channel gets delayed by its distance shortfall ÷ speed of sound (${SPEED_OF_SOUND_CM_PER_MS} cm/ms), so all channels arrive together.<br>
+    <strong>Order:</strong> this step runs after EQ — EQ shifts each driver's own phase response, so time-aligning afterwards (or re-checking it after EQ, if you did it earlier) gives the truest picture of what actually reaches your ear.<br>
+    <strong>⚠ Field mapping confidence:</strong> the delay value is written to the <code>&lt;T P PM T&gt;</code> element next to each channel's <code>&lt;Vol&gt;</code>, inferred from file analysis (units ≈ 0.01 ms). Confirm against PC-Tool's Time/Distance tab after exporting.
+  </div>
+
+  <div class="inst-card" style="margin-bottom:12px">
+    <div class="inst-hdr"><div class="inst-num">📏</div><div class="inst-title-txt">Distance to ear, per driver (cm)</div></div>
+    <div class="inst-body">
+      ${chans.length ? rows : '<div class="note warn">No channels in the current channel map — check Setup → Channel mapping.</div>'}
+    </div>
+  </div>
+
+  ${allEntered ? `
+  <div class="note tip" style="margin-top:4px">
+    All ${chans.length} distances entered. <strong>Apply</strong> writes the computed delays into the .afpx, then export and continue.
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
+    <button class="btn grn" onclick="applyTimeAlignment()">Apply time alignment to .afpx</button>
+    <button class="btn prim" onclick="exportAfpx()">Export .afpx</button>
+    <button class="btn" onclick="nextStep()">Continue →</button>
+    <button class="btn" onclick="clearTimeAlignment()">Clear distances</button>
+  </div>` : `
+  <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
+    <button class="btn" onclick="nextStep()">Skip time alignment →</button>
+    ${chans.length && Object.keys(dists).length ? '<button class="btn" onclick="clearTimeAlignment()">Clear distances</button>' : ''}
+  </div>`}
+</div>`;
 }
 
 // ── CONSOLIDATED EQ SCREEN ────────────────────────────────────────────────────
