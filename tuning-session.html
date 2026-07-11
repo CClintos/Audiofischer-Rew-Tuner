@@ -266,11 +266,135 @@ canvas.fr-cv{display:block;width:100%;height:160px}
 // modelled treble (10–20 kHz) vs what the DSP actually does — keep them separate.
 const SR = 96000;
 function syncSR(){ /* no-op: EQ math is fixed at the 96 kHz DSP rate (see SR above) */ }
-const CH_NAMES = {0:'Front L High',1:'Front R High',2:'Front L Low',3:'Front R Low',4:'Rear L Full',5:'Rear R Full',6:'Subwoofer 1',7:'Subwoofer 2'};
-const AMP_NAMES = {0:'AMP Out A',1:'AMP Out B',2:'AMP Out C',3:'AMP Out D',4:'AMP Out E',5:'AMP Out F',6:'Line Out G',7:'Line Out H'};
-const CH_ROLE = {0:'tweeter',1:'tweeter',2:'midbass',3:'midbass',4:'rear',5:'rear',6:'sub',7:'sub'};
-// L/R counterpart for polarity comparison -- same driver type, same crossover, should match
-const CH_PAIR = {0:1,1:0,2:3,3:2,4:5,5:4};
+// ── DYNAMIC CHANNEL MAP ──────────────────────────────────────────────────────
+// Every channel-specific fact the app needs (name, amp label, role, L/R partner,
+// level passband/offset) is data, not code -- so a different DSP/wiring/channel
+// count just needs a different ST.channelMap, editable from the Setup step
+// (see renderChannelMapPanel/applyChannelMapJson). This ships the Helix P SIX
+// DSP MK2's fixed 8-channel layout as the default; everything below is derived
+// from ST.channelMap by rebuildChannelConfig() and re-derived any time it changes.
+const DEFAULT_CHANNEL_MAP = [
+  {on:0, name:'Front L High', amp:'AMP Out A', role:'tweeter', pair:1, flo:3000, fhi:10000, isRef:false, levelOffsetDb:0},
+  {on:1, name:'Front R High', amp:'AMP Out B', role:'tweeter', pair:0, flo:3000, fhi:10000, isRef:false, levelOffsetDb:0},
+  {on:2, name:'Front L Low',  amp:'AMP Out C', role:'midbass', pair:3, flo:200,  fhi:1600,  isRef:true,  levelOffsetDb:0},
+  {on:3, name:'Front R Low',  amp:'AMP Out D', role:'midbass', pair:2, flo:200,  fhi:1600,  isRef:false, levelOffsetDb:0},
+  {on:4, name:'Rear L Full',  amp:'AMP Out E', role:'rear',    pair:5, flo:300,  fhi:2000,  isRef:false, levelOffsetDb:-10},
+  {on:5, name:'Rear R Full',  amp:'AMP Out F', role:'rear',    pair:4, flo:300,  fhi:2000,  isRef:false, levelOffsetDb:-10},
+  {on:6, name:'Subwoofer 1',  amp:'Line Out G', role:'sub',    pair:7, flo:40,   fhi:80,    isRef:false, levelOffsetDb:0},
+  {on:7, name:'Subwoofer 2',  amp:'Line Out H', role:'sub',    pair:6, flo:40,   fhi:80,    isRef:false, levelOffsetDb:0},
+];
+// Defaults for the stock 8-channel P SIX layout's combined-pair checks (Verify
+// step). Like the channel map itself, this is user-editable data (ST.combinedPairs,
+// same JSON panel on Setup) — channel numbers here only make sense for your own
+// map, so if you change the channel map, revisit these too (or delete pairs that
+// don't apply). channels: the OC numbers muted-in together for this sweep.
+// nameTag: lowercase substring the user's REW measurement title must contain for
+// captureCombinedCheck to prefer it over "most recent".
+const DEFAULT_COMBINED_PAIRS = [
+  {id:'frontL', channels:[0,2], label:'Front L: tweeter + midbass', mute:'Front L High + Front L Low', nameHint:'Combo FL', nameTag:'combo fl'},
+  {id:'frontR', channels:[1,3], label:'Front R: tweeter + midbass', mute:'Front R High + Front R Low', nameHint:'Combo FR', nameTag:'combo fr'},
+  {id:'frontLR', channels:[2,3], label:'Front L + R midbass (imaging)', mute:'Front L Low + Front R Low', band:[300,3000], nameHint:'Combo LR', nameTag:'combo lr'},
+  {id:'subMb', channels:[6,3], label:'Sub + Front R midbass (driver-seat bass integration — swap to Front L Low if your driver seat is on the left)', mute:'Subwoofer 1 + Front R Low', band:[40,160], nameHint:'Combo Sub', nameTag:'combo sub',
+   phaseHint:' For sub/midbass this is most often a phase/timing issue: try the sub polarity switch, nudge the sub delay, or the HELIX sub phase slider — re-take this sweep after each and keep whichever sums highest at the crossover. Do not EQ a sub/midbass null; you would just burn headroom into a cancellation.'},
+];
+let COMBINED_PAIRS = [];
+let CH_NAMES={}, AMP_NAMES={}, CH_ROLE={}, CH_PAIR={}, SUB_CHANNELS=[];
+function rebuildChannelConfig(){
+  const map = (ST.channelMap && ST.channelMap.length) ? ST.channelMap : DEFAULT_CHANNEL_MAP;
+  CH_NAMES={}; AMP_NAMES={}; CH_ROLE={}; CH_PAIR={};
+  map.forEach(c=>{
+    CH_NAMES[c.on]=c.name; AMP_NAMES[c.on]=c.amp||''; CH_ROLE[c.on]=c.role;
+    if(c.pair!=null) CH_PAIR[c.on]=c.pair;
+  });
+  SUB_CHANNELS = map.filter(c=>c.role==='sub').map(c=>c.on).sort((a,b)=>a-b);
+  EQ_CHANNELS = map.map(c=>({
+    id:'ch'+c.on, channel:c.on, label:c.name, phase:(c.role||'').toUpperCase(), type:'measure',
+    hint: c.role==='tweeter'?'Tweeter.' : c.role==='midbass'?'Midbass/midrange.' : c.role==='rear'?'Rear fill — light touch, ambience only.' : c.role==='sub'?'Sub — flat target.' : ''
+  }));
+  LEVEL_CHANNELS = map.map(c=>({on:c.on, name:c.name, amp:c.amp||'', flo:c.flo, fhi:c.fhi, isRef:!!c.isRef, note:c.isRef?'Reference channel — others balanced to this':''}));
+  LEVEL_OFFSET = {}; map.forEach(c=>{ LEVEL_OFFSET[c.on]=c.levelOffsetDb||0; });
+  // Right side of a matched pair mirrors its left partner's level (see MATCHED
+  // L/R PAIRS below) -- "right side" = the higher channel number of any pair.
+  LR_RIGHT_SIDE = new Set(map.filter(c=>c.pair!=null && c.pair<c.on).map(c=>c.on));
+  // Combined-pair checks only make sense if every channel they reference still
+  // exists in this map -- silently drop any that don't (e.g. after switching to
+  // a smaller channel map) rather than showing a broken card.
+  const src=(ST.combinedPairs && ST.combinedPairs.length) ? ST.combinedPairs : DEFAULT_COMBINED_PAIRS;
+  const validOn=new Set(map.map(c=>c.on));
+  COMBINED_PAIRS = src.filter(p=>p.channels.every(on=>validOn.has(on)));
+}
+
+// ── CHANNEL MAP EDITOR (Setup step) ─────────────────────────────────────────
+// Lets anyone adapt the app to a DSP with a different channel count/role/wiring
+// than the stock Helix P SIX 8-channel default, without editing code. Edited as
+// JSON rather than a bespoke table UI -- one schema, easy to validate, easy to
+// share/back up a known-good mapping as a snippet.
+function renderChannelMapPanel(){
+  const map=(ST.channelMap && ST.channelMap.length) ? ST.channelMap : DEFAULT_CHANNEL_MAP;
+  const isCustom = !!(ST.channelMap && ST.channelMap.length);
+  const rows=map.map(c=>`<tr>
+    <td style="padding:3px 8px;font-family:var(--mono);font-size:11px">${c.on}</td>
+    <td style="padding:3px 8px;font-size:12px">${c.name}</td>
+    <td style="padding:3px 8px;font-family:var(--mono);font-size:11px;color:var(--ink3)">${c.role}</td>
+    <td style="padding:3px 8px;font-family:var(--mono);font-size:11px;color:var(--ink3)">${c.flo}–${c.fhi} Hz</td>
+    <td style="padding:3px 8px;font-family:var(--mono);font-size:11px;color:var(--ink3)">${c.isRef?'ref':''}</td>
+  </tr>`).join('');
+  return `<div class="inst-card">
+    <div class="inst-hdr"><div class="inst-num">04</div><div class="inst-title-txt">Channel mapping ${isCustom?'<span style="color:var(--amber);font-size:11px;font-weight:normal">(customized)</span>':'<span style="color:var(--ink3);font-size:11px;font-weight:normal">(stock P SIX 8-channel default)</span>'}</div></div>
+    <div class="inst-body">
+      Every output channel this app knows about — number, name, role, and level-matching passband — comes from this table, not from your loaded <code>.afpx</code>. If your DSP has a different channel count or wiring than the stock 8-channel Helix P SIX layout (2× tweeter, 2× midbass, 2× rear, 2× sub), edit it here.
+      <table style="width:100%;border-collapse:collapse;margin:8px 0">
+        <thead><tr style="color:var(--ink3);font-size:10px;text-transform:uppercase">
+          <th style="text-align:left;padding:3px 8px">Ch</th><th style="text-align:left;padding:3px 8px">Name</th>
+          <th style="text-align:left;padding:3px 8px">Role</th><th style="text-align:left;padding:3px 8px">Level band</th>
+          <th style="text-align:left;padding:3px 8px"></th>
+        </tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      <details ${isCustom?'':''}>
+        <summary style="cursor:pointer;font-size:11px;color:var(--ink2)">Edit as JSON</summary>
+        <div style="margin-top:8px">
+          <div class="indent" style="margin-bottom:6px">Each entry: <code>on</code> (DSP output channel number), <code>name</code>, <code>amp</code> (optional label), <code>role</code> (<code>tweeter</code>/<code>midbass</code>/<code>rear</code>/<code>sub</code> — controls EQ band limits and matching behavior), <code>pair</code> (its L/R partner's channel number, or omit if none), <code>flo</code>/<code>fhi</code> (Hz passband used for level matching), <code>isRef</code> (true for exactly one channel — every other channel's level is matched to it), <code>levelOffsetDb</code> (house offset from the reference, e.g. rear fill runs ~−10 dB).</div>
+          <textarea id="channelMapJson" spellcheck="false" style="width:100%;height:160px;background:var(--bg2);border:1px solid var(--line);color:var(--ink);border-radius:4px;padding:8px;font-family:var(--mono);font-size:11px;box-sizing:border-box">${JSON.stringify(map,null,2)}</textarea>
+          <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">
+            <button class="btn prim" onclick="applyChannelMapJson()">Apply channel map</button>
+            <button class="btn" onclick="resetChannelMapDefault()">Reset to P SIX default</button>
+          </div>
+          <div class="indent" style="margin-top:6px;color:var(--amber);font-size:11px">⚠ Changing this after you've already measured/EQ'd channels can orphan that per-channel data (it's keyed to the channel number). Best set once, at the start, before Levels/EQ.</div>
+        </div>
+      </details>
+    </div>
+  </div>`;
+}
+function applyChannelMapJson(){
+  const el=document.getElementById('channelMapJson');
+  if(!el) return;
+  let parsed;
+  try{ parsed=JSON.parse(el.value); }catch(e){ toast('Invalid JSON: '+e.message,'err'); return; }
+  if(!Array.isArray(parsed) || !parsed.length){ toast('Channel map must be a non-empty array','err'); return; }
+  for(const c of parsed){
+    if(typeof c.on!=='number' || !c.name || !c.role){ toast('Each entry needs at least on (number), name, role','err'); return; }
+  }
+  if(!parsed.some(c=>c.isRef)){ toast('Warning: no channel marked isRef:true — level matching needs one reference channel','warn'); }
+  ST.channelMap=parsed;
+  rebuildChannelConfig();
+  ST.stepState = Object.fromEntries([...STEPS,...EQ_CHANNELS].map(s=>[s.id, ST.stepState[s.id]||defaultChannelState()]));
+  saveSession();
+  renderRail();
+  renderStep(ST.currentStep);
+  toast(`Channel map applied — ${parsed.length} channels`,'ok');
+}
+function resetChannelMapDefault(){
+  if(!confirm('Reset to the stock P SIX 8-channel default? Your custom mapping will be discarded.')) return;
+  ST.channelMap=null;
+  ST.combinedPairs=null;
+  rebuildChannelConfig();
+  ST.stepState = Object.fromEntries([...STEPS,...EQ_CHANNELS].map(s=>[s.id, ST.stepState[s.id]||defaultChannelState()]));
+  saveSession();
+  renderRail();
+  renderStep(ST.currentStep);
+  toast('Channel map reset to default','ok');
+}
 
 // Role → target curve description
 const ROLE_TARGET = {
@@ -304,32 +428,14 @@ const STEPS = [
 // STEPS, so they don't render as separate rail nodes / screens. Their per-channel
 // state still lives in ST.stepState['ch0'..'ch6'], so every existing reference to
 // those channels keeps working unchanged.
-const EQ_CHANNELS = [
-  {id:'ch0', channel:0, label:'Front L High', phase:'TWEETER L', type:'measure', hint:"L tweeter — EQ'd separately from R (different A-pillar reflections)."},
-  {id:'ch1', channel:1, label:'Front R High', phase:'TWEETER R', type:'measure', hint:'R tweeter.'},
-  {id:'ch2', channel:2, label:'Front L Low',  phase:'MIDBASS L', type:'measure', hint:'L midbass — the workhorse, expect the most correction.'},
-  {id:'ch3', channel:3, label:'Front R Low',  phase:'MIDBASS R', type:'measure', hint:'R midbass — a cabin is rarely symmetric, so it differs from L.'},
-  {id:'ch4', channel:4, label:'Rear L Full',  phase:'REAR L', type:'measure', hint:'Rear fill — light touch, ambience only.'},
-  {id:'ch5', channel:5, label:'Rear R Full',  phase:'REAR R', type:'measure', hint:'Rear fill R.'},
-  {id:'ch6', channel:6, label:'Subwoofer 1',  phase:'SUB', type:'measure', hint:'Sub — flat target. Play both Line Out G+H (they sum mono).'},
-];
-
-// ── STATE ─────────────────────────────────────────────────────────────────────
-// Level matching channel definitions — passband for in-band SPL averaging
-const LEVEL_CHANNELS = [
-  {on:2, name:'Front L Low',  amp:'AMP Out C', flo:200,  fhi:1600, isRef:true,  note:'Reference channel — others balanced to this'},
-  {on:3, name:'Front R Low',  amp:'AMP Out D', flo:200,  fhi:1600, isRef:false, note:'Match to L midbass'},
-  {on:0, name:'Front L High', amp:'AMP Out A', flo:3000, fhi:10000,isRef:false, note:'Match tweeter to midbass SPL in overlap'},
-  {on:1, name:'Front R High', amp:'AMP Out B', flo:3000, fhi:10000,isRef:false, note:'Match to L tweeter'},
-  {on:4, name:'Rear L Full',  amp:'AMP Out E', flo:300,  fhi:2000, isRef:false, note:'Rear fill — set 10–15 dB below front'},
-  {on:5, name:'Rear R Full',  amp:'AMP Out F', flo:300,  fhi:2000, isRef:false, note:'Match to rear L'},
-  {on:6, name:'Subwoofer 1',  amp:'Line Out G', flo:40,  fhi:80,   isRef:false, note:'Sub — matched to midbass as a neutral start, then add bass lift by ear'},
-];
-
-// Offset map for level matching. Rear fill sits ~10 dB below the front stage;
-// sub and front drivers are matched flat to the midbass reference.
-const LEVEL_OFFSET = {0:0, 1:0, 2:0, 3:0, 4:-10, 5:-10, 6:0, 7:0};
+// EQ_CHANNELS, LEVEL_CHANNELS, LEVEL_OFFSET are now derived from ST.channelMap
+// by rebuildChannelConfig() (see DYNAMIC CHANNEL MAP above) -- declared here so
+// every downstream reference (unchanged, ~65 call sites) keeps working as-is.
+let EQ_CHANNELS = [], LEVEL_CHANNELS = [], LEVEL_OFFSET = {};
 function levelOffset(on){ return LEVEL_OFFSET[on]||0; }
+// The channel number flagged isRef:true in the channel map (default 2 = Front L
+// Low on the stock P SIX layout) -- every level reading is balanced against this.
+function refLevelChannel(){ const c=LEVEL_CHANNELS.find(c=>c.isRef); return c?c.on:2; }
 
 // ── MATCHED L/R PAIRS — KEEP EQUAL ──────────────────────────────────────────────
 // Matching steady-state SPL at a single (off-centre) seat over-corrects L/R: the
@@ -342,7 +448,7 @@ function levelOffset(on){ return LEVEL_OFFSET[on]||0; }
 // than level-matched independently. (The left/far side is also the cleaner level
 // reading, less inflated by proximity, so it's the one we anchor the pair to.)
 // Right-side channels that mirror their left partner's level.
-const LR_RIGHT_SIDE = new Set([1,3,5]);
+let LR_RIGHT_SIDE = new Set();
 
 // How much louder/quieter this driver's band should sit than the REFERENCE
 // band according to the loaded target curve. This is the house-curve TILT (e.g.
@@ -408,7 +514,7 @@ function levelTrimFor(on, refSpl){
 }
 
 function levelTrimsSettled(){
-  const refSpl = ST.levelReadings[2]?.spl;
+  const refSpl = ST.levelReadings[refLevelChannel()]?.spl;
   const readings = LEVEL_CHANNELS.filter(c=>ST.levelReadings[c.on]);
   return refSpl!==undefined && readings.length>0 && readings.every(ch=>{
     const tf = levelTrimFor(ch.on, refSpl);
@@ -869,7 +975,10 @@ const ST = {
   eqShowFilters: {},    // channel -> bool: filter table expanded (session-transient)
   eqSettingsOpen: false, // EQ step: expand mic/device panel (collapsed summary by default)
   _devices: null,       // cached /sd/devices list (not persisted)
+  channelMap: null,     // null = use DEFAULT_CHANNEL_MAP (stock P SIX 8-ch layout); set via the Setup step's Channel mapping panel to adapt to a different DSP/wiring
+  combinedPairs: null,  // null = use DEFAULT_COMBINED_PAIRS; edited alongside channelMap
 };
+rebuildChannelConfig(); // populate CH_NAMES/EQ_CHANNELS/etc. from the default map before first render
 
 // ── SESSION PERSISTENCE ────────────────────────────────────────────────────────
 const SESSION_KEY='sqTuningSession';
@@ -918,6 +1027,8 @@ function saveSession(){
       exclusive: ST.exclusive,
       matcherStrategy: ST.matcherStrategy,
       verifyEqLoaded: ST.verifyEqLoaded,
+      channelMap: ST.channelMap,
+      combinedPairs: ST.combinedPairs,
       savedAt: Date.now(),
     }));
   }catch(e){
@@ -937,6 +1048,11 @@ function loadSessionFromStorage(){
   if(!raw) return;
   try{
     const d=JSON.parse(raw);
+    // Restore the channel map FIRST and rebuild CH_NAMES/EQ_CHANNELS/etc. from it
+    // before anything below reads them (e.g. the stepState fill-in just after).
+    if(d.channelMap) ST.channelMap=d.channelMap;
+    if(d.combinedPairs) ST.combinedPairs=d.combinedPairs;
+    rebuildChannelConfig();
     if(d.stepState){
       ST.stepState=d.stepState;
       // fill in any steps added since this session was saved
@@ -991,6 +1107,9 @@ function clearSession(){
   // HTML), a reload would just re-load that embedded session and undo the reset.
   ST.connected = false;
   ST.currentStep = 0;
+  ST.channelMap = null;
+  ST.combinedPairs = null;
+  rebuildChannelConfig();
   ST.stepState = Object.fromEntries([...STEPS,...EQ_CHANNELS].map(s=>[s.id,defaultChannelState()]));
   ST.xml = null;
   ST.xmlHeader = null;
@@ -1067,6 +1186,8 @@ function exportSessionHtml(){
     verifyEqLoaded: ST.verifyEqLoaded,
     autoMirrorSub: ST.autoMirrorSub,
     targetName: ST.targetName,
+    channelMap: ST.channelMap,
+    combinedPairs: ST.combinedPairs,
     savedAt: Date.now(),
   };
   const json=JSON.stringify(data).replace(/</g,'\\u003c');
@@ -1098,6 +1219,9 @@ function loadEmbeddedSession(){
   if(!el) return false;
   try{
     const d=JSON.parse(el.textContent);
+    if(d.channelMap) ST.channelMap=d.channelMap;
+    if(d.combinedPairs) ST.combinedPairs=d.combinedPairs;
+    rebuildChannelConfig();
     if(d.stepState){
       ST.stepState=d.stepState;
       [...STEPS,...EQ_CHANNELS].forEach(s=>{ if(!ST.stepState[s.id]) ST.stepState[s.id]=defaultChannelState(); });
@@ -1385,8 +1509,9 @@ function renderSetupStep(){
       </div>
     </div>
   </div>
+  ${renderChannelMapPanel()}
   <div class="inst-card">
-    <div class="inst-hdr"><div class="inst-num">04</div><div class="inst-title-txt">Measurement checklist — check before you start measuring</div></div>
+    <div class="inst-hdr"><div class="inst-num">05</div><div class="inst-title-txt">Measurement checklist — check before you start measuring</div></div>
     <div class="inst-body">These matter more than anything in this app. Wrong levels or a moved mic will give every channel a different reference and the EQ won't add up correctly.
       <div class="indent">
         <em>One-time:</em><br>
@@ -1410,7 +1535,7 @@ function renderSetupStep(){
     </div>
   </div>
   <div class="inst-card">
-    <div class="inst-hdr"><div class="inst-num">05</div><div class="inst-title-txt">Crossover / EQ-match bands per channel</div></div>
+    <div class="inst-hdr"><div class="inst-num">06</div><div class="inst-title-txt">Crossover / EQ-match bands per channel</div></div>
     <div class="inst-body">This is the frequency range the app generates EQ over for each driver — it does <em>not</em> change your crossovers, just where EQ is applied. ${ST.xml?`Auto-filled from the crossovers in <strong>${ST.afpxName}</strong> where set.`:`Load your .afpx and these auto-fill from your crossovers.`} Edit any value to override; leave blank to fall back to the detected/default.
       <table class="band-table" style="width:100%;margin-top:10px;border-collapse:collapse">
         <thead><tr style="text-align:left;font-family:var(--mono);font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:var(--ink3)">
@@ -1434,7 +1559,7 @@ function renderSetupStep(){
     </div>
   </div>
   <div class="inst-card">
-    <div class="inst-hdr"><div class="inst-num">06</div><div class="inst-title-txt">L/R balance correction (optional)</div></div>
+    <div class="inst-hdr"><div class="inst-num">07</div><div class="inst-title-txt">L/R balance correction (optional)</div></div>
     <div class="inst-body">
       <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer">
         <input type="checkbox" ${ST.lrCorrection?'checked':''} onchange="ST.lrCorrection=this.checked;saveSession();" style="margin-top:3px">
@@ -2601,7 +2726,7 @@ function gotoLevelStep(){ const i=STEPS.findIndex(s=>s.type==='levels'); if(i>=0
 function renderEqStep(){
   const connected=ST.connected;
   const doneCh=EQ_CHANNELS.filter(c=>ST.stepState[c.id].status==='done').length;
-  const subDone=ST.stepState.ch6.status==='done';
+  const subDone=SUB_CHANNELS.length ? ST.stepState['ch'+SUB_CHANNELS[0]].status==='done' : false;
   // rewless gating: everything needed before the per-channel Tune this driver works
   // External-source MMM only records (the user plays pink off the head unit), so
   // it doesn't need an output device wired to the DSP.
@@ -2795,7 +2920,7 @@ function renderLevelStep(){
     try{ const d=new DOMParser().parseFromString(ST.xml,'text/xml'); if(mirrorSubLevelInDoc(d)) commitXml(d); }catch(_){}
   }
   const allRead = LEVEL_CHANNELS.every(c => ST.levelReadings[c.on]);
-  const refSpl = ST.levelReadings[2]?.spl ?? null;
+  const refSpl = ST.levelReadings[refLevelChannel()]?.spl ?? null;
   const readings = LEVEL_CHANNELS.filter(c=>ST.levelReadings[c.on]);
   const trimsAllApplied = refSpl!==null && readings.length>0 && readings.every(ch=>{
     const tf = levelTrimFor(ch.on, refSpl);
@@ -2916,7 +3041,7 @@ function gainStructureCard(){
 }
 
 function plannedLevelTrimCard(){
-  const refSpl = ST.levelReadings[2]?.spl;
+  const refSpl = ST.levelReadings[refLevelChannel()]?.spl;
   if(!ST.xml || refSpl===undefined) return '';
   const rows = LEVEL_CHANNELS.filter(ch=>ST.levelReadings[ch.on]).map(ch=>{
     const tf=levelTrimFor(ch.on, refSpl);
@@ -2944,7 +3069,7 @@ function plannedLevelTrimCard(){
 }
 
 function buildBalanceViz(){
-  const refSpl = ST.levelReadings[2]?.spl;
+  const refSpl = ST.levelReadings[refLevelChannel()]?.spl;
   if(refSpl === undefined) return '';
   const bars = LEVEL_CHANNELS.filter(c=>ST.levelReadings[c.on]).map(ch=>{
     const spl = ST.levelReadings[ch.on].spl;
@@ -3054,7 +3179,7 @@ function updateLevelCard(on){
   const r = ST.levelReadings[on];
   const ch = LEVEL_CHANNELS.find(c=>c.on===on);
   if(!r||!ch) return;
-  const refSpl = ST.levelReadings[2]?.spl ?? null;
+  const refSpl = ST.levelReadings[refLevelChannel()]?.spl ?? null;
   const tf = (refSpl!==null&&!ch.isRef) ? levelTrimFor(ch.on, refSpl) : null;
   const trim = tf ? tf.trim : null;
   const meter = Math.max(0,Math.min(100,(r.spl+60)/40*100));
@@ -3145,9 +3270,9 @@ function applyLevelTrim(on, trimDb){
     const actualTrim = newDb - curDb;
     const newLin = Math.pow(10, newDb/20);
     vol.setAttribute('L', newLin.toString());
-    // Keep Subwoofer 2 (ch7) locked to Subwoofer 1 (ch6) on the same write, so a
+    // Keep the second sub output locked to the first on the same write, so a
     // level trim can't leave the two sub outputs at different levels.
-    const subMirroredLevel = (on===6 && subsLinked()) ? mirrorSubLevelInDoc(doc) : false;
+    const subMirroredLevel = (on===SUB_CHANNELS[0] && subsLinked()) ? mirrorSubLevelInDoc(doc) : false;
     commitXml(doc);
     const r = ST.levelReadings[on];
     if(r && typeof r.spl==='number') r.spl = parseFloat((r.spl + actualTrim).toFixed(2));
@@ -3160,7 +3285,7 @@ function applyLevelTrim(on, trimDb){
 
 function applyAllTrims(){
   if(!ST.xml){toast('Load .afpx first','err');return;}
-  const refSpl = ST.levelReadings[2]?.spl;
+  const refSpl = ST.levelReadings[refLevelChannel()]?.spl;
   if(refSpl===undefined){toast('No reference reading — measure L midbass first','err');return;}
   let applied = 0, matched = 0;
   const plan = LEVEL_CHANNELS.map(ch=>{
@@ -3177,9 +3302,9 @@ function applyAllTrims(){
       applied++;
     }
   });
-  // Always force Subwoofer 2 to match Subwoofer 1, even when the sub's own trim was
-  // ~0 (so applyLevelTrim(6) above didn't run) — otherwise a previously-diverged
-  // ch7 would silently stay out of sync.
+  // Always force the second sub output to match the first, even when the sub's own
+  // trim was ~0 (so applyLevelTrim above didn't run) — otherwise a previously-
+  // diverged second sub output would silently stay out of sync.
   if(subsLinked() && ST.xml && Math.abs(subLevelDivergenceDb()||0) >= 0.05){
     try{ const doc=new DOMParser().parseFromString(ST.xml,'text/xml'); if(mirrorSubLevelInDoc(doc)) commitXml(doc); }catch(_){}
   }
@@ -3191,70 +3316,81 @@ function applyAllTrims(){
 
 // ── DUAL SUB OUTPUT MIRROR ─────────────────────────────────────────────────────
 // Some installs route the same physical sub to two DSP outputs (e.g. dual
-// voice-coil via Line Out G + H). Channel 7 starts flat, so without this it
-// never gets the EQ/trim worked out for channel 6.
+// voice-coil via two amp channels). The second sub output starts flat, so
+// without this it never gets the EQ/trim worked out for the first. Fully
+// dynamic on SUB_CHANNELS (from the channel map) — if your map has one sub
+// channel this is skipped entirely; if it has two, they're kept in lockstep;
+// three or more only mirrors the first pair (edit the map's roles if that's
+// wrong for your install).
 function mirrorSubToCh7(){
   if(!ST.xml){toast('Load .afpx first','err');return;}
-  const ss=ST.stepState['ch6'];
-  if(ss.status!=='done'){toast('EQ Subwoofer 1 (Line Out G) first','err');return;}
+  if(SUB_CHANNELS.length<2){toast('Only one sub channel in the current channel map — nothing to mirror','err');return;}
+  const [a,b]=SUB_CHANNELS;
+  const ss=ST.stepState['ch'+a];
+  if(ss.status!=='done'){toast(`EQ ${CH_NAMES[a]} first`,'err');return;}
   try{
     const doc=new DOMParser().parseFromString(ST.xml,'text/xml');
-    const oc6=doc.querySelector('OC[ON="6"]'), oc7=doc.querySelector('OC[ON="7"]');
-    if(!oc6||!oc7){toast('Channel 6/7 not found in .afpx','err');return;}
-    const fils7=[...oc7.querySelectorAll('Fil')];
-    fils7.filter(f=>f.getAttribute('T')==='17').forEach(f=>{f.setAttribute('T','1');f.setAttribute('G','0');});
-    const slots7=fils7.filter(f=>f.getAttribute('T')==='1');
-    const active6=[...oc6.querySelectorAll('Fil[T="17"]')];
-    const count=Math.min(slots7.length, active6.length);
+    const ocA=doc.querySelector(`OC[ON="${a}"]`), ocB=doc.querySelector(`OC[ON="${b}"]`);
+    if(!ocA||!ocB){toast(`Channel ${a}/${b} not found in .afpx`,'err');return;}
+    const filsB=[...ocB.querySelectorAll('Fil')];
+    filsB.filter(f=>f.getAttribute('T')==='17').forEach(f=>{f.setAttribute('T','1');f.setAttribute('G','0');});
+    const slotsB=filsB.filter(f=>f.getAttribute('T')==='1');
+    const activeA=[...ocA.querySelectorAll('Fil[T="17"]')];
+    const count=Math.min(slotsB.length, activeA.length);
     for(let i=0;i<count;i++){
-      slots7[i].setAttribute('T','17');
-      slots7[i].setAttribute('F', active6[i].getAttribute('F'));
-      slots7[i].setAttribute('Q', active6[i].getAttribute('Q'));
-      slots7[i].setAttribute('G', active6[i].getAttribute('G'));
+      slotsB[i].setAttribute('T','17');
+      slotsB[i].setAttribute('F', activeA[i].getAttribute('F'));
+      slotsB[i].setAttribute('Q', activeA[i].getAttribute('Q'));
+      slotsB[i].setAttribute('G', activeA[i].getAttribute('G'));
     }
-    const vol6=oc6.querySelector('Vol'), vol7=oc7.querySelector('Vol');
-    if(vol6&&vol7) vol7.setAttribute('L', vol6.getAttribute('L'));
+    const volA=ocA.querySelector('Vol'), volB=ocB.querySelector('Vol');
+    if(volA&&volB) volB.setAttribute('L', volA.getAttribute('L'));
     mirrorSubTimingInDoc(doc);
     commitXml(doc);
     ST.subMirrored=true;
     saveSession();
     renderStep(ST.currentStep);
-    toast(`Mirrored ${count} EQ filter${count!==1?'s':''} + level/timing to Subwoofer 2 (Line Out H)`,'ok');
+    toast(`Mirrored ${count} EQ filter${count!==1?'s':''} + level/timing to ${CH_NAMES[b]}`,'ok');
   }catch(e){toast('Mirror failed: '+e.message,'err');}
 }
 
-// Subwoofer 2 (ch7) always mirrors Subwoofer 1 (ch6) — this rig runs one physical
-// sub off both Line Out G + H, so EVERY change to ch6 (EQ, level, sub-blend delay/
-// polarity) propagates to ch7 automatically and silently. No toggle, no buttons.
-function subsLinked(){ return true; }
+// The second sub output always mirrors the first when the channel map defines
+// exactly two sub channels — EVERY change to the first (EQ, level, timing)
+// propagates to the second automatically and silently. No toggle, no buttons.
+function subsLinked(){ return SUB_CHANNELS.length>=2; }
 function mirrorSubLevelInDoc(doc){
-  const v6=doc.querySelector('OC[ON="6"] Vol'), v7=doc.querySelector('OC[ON="7"] Vol');
-  if(v6&&v7 && v6.getAttribute('L')!=null){ v7.setAttribute('L', v6.getAttribute('L')); return true; }
+  if(SUB_CHANNELS.length<2) return false;
+  const [a,b]=SUB_CHANNELS;
+  const vA=doc.querySelector(`OC[ON="${a}"] Vol`), vB=doc.querySelector(`OC[ON="${b}"] Vol`);
+  if(vA&&vB && vA.getAttribute('L')!=null){ vB.setAttribute('L', vA.getAttribute('L')); return true; }
   return false;
 }
 function mirrorSubTimingInDoc(doc){
-  const oc6=doc.querySelector('OC[ON="6"]'), oc7=doc.querySelector('OC[ON="7"]');
-  if(!oc6||!oc7) return false;
-  const t6=oc6.querySelector('T'), t7=oc7.querySelector('T');
-  if(!t6||!t7) return false;
-  t7.setAttribute('T', t6.getAttribute('T')||'0');
-  t7.setAttribute('PM', t6.getAttribute('PM')||'1');
-  ['IS','CINV'].forEach(a=>{
-    if(oc6.getAttribute(a)!=null) oc7.setAttribute(a, oc6.getAttribute(a));
+  if(SUB_CHANNELS.length<2) return false;
+  const [a,b]=SUB_CHANNELS;
+  const ocA=doc.querySelector(`OC[ON="${a}"]`), ocB=doc.querySelector(`OC[ON="${b}"]`);
+  if(!ocA||!ocB) return false;
+  const tA=ocA.querySelector('T'), tB=ocB.querySelector('T');
+  if(!tA||!tB) return false;
+  tB.setAttribute('T', tA.getAttribute('T')||'0');
+  tB.setAttribute('PM', tA.getAttribute('PM')||'1');
+  ['IS','CINV'].forEach(attr=>{
+    if(ocA.getAttribute(attr)!=null) ocB.setAttribute(attr, ocA.getAttribute(attr));
   });
   return true;
 }
 // dB difference between the two sub outputs' current Vol, or null if not comparable.
 // Used to flag a silent divergence even if mirroring was off when a change landed.
 function subLevelDivergenceDb(){
-  if(!ST.xml) return null;
+  if(!ST.xml || SUB_CHANNELS.length<2) return null;
   try{
+    const [a,b]=SUB_CHANNELS;
     const doc=new DOMParser().parseFromString(ST.xml,'text/xml');
-    const v6=doc.querySelector('OC[ON="6"] Vol'), v7=doc.querySelector('OC[ON="7"] Vol');
-    if(!v6||!v7) return null;
-    const l6=parseFloat(v6.getAttribute('L')), l7=parseFloat(v7.getAttribute('L'));
-    if(!(l6>0)||!(l7>0)) return null;
-    return 20*Math.log10(l6) - 20*Math.log10(l7);
+    const vA=doc.querySelector(`OC[ON="${a}"] Vol`), vB=doc.querySelector(`OC[ON="${b}"] Vol`);
+    if(!vA||!vB) return null;
+    const lA=parseFloat(vA.getAttribute('L')), lB=parseFloat(vB.getAttribute('L'));
+    if(!(lA>0)||!(lB>0)) return null;
+    return 20*Math.log10(lA) - 20*Math.log10(lB);
   }catch(_){ return null; }
 }
 const DSP_SR = 96000; // HELIX DSP internal rate; delay attr <T T> is in samples at this rate
@@ -3264,7 +3400,7 @@ function readAfpxDelays(){
   if(!ST.xml) return d;
   try{
     const doc=new DOMParser().parseFromString(ST.xml,'text/xml');
-    [0,1,2,3,4,5,6,7].forEach(on=>{
+    Object.keys(CH_NAMES).map(Number).forEach(on=>{
       const oc=doc.querySelector(`OC[ON="${on}"]`); if(!oc) return;
       const t=oc.querySelector('T'); if(!t) return;
       const samp=parseInt(t.getAttribute('T')||'0',10)||0;
@@ -3274,29 +3410,34 @@ function readAfpxDelays(){
   return d;
 }
 function subTimingDivergenceMs(){
-  if(!ST.xml) return null;
+  if(!ST.xml || SUB_CHANNELS.length<2) return null;
+  const [a,b]=SUB_CHANNELS;
   const d=readAfpxDelays();
-  if(!d[6]||!d[7]) return null;
-  return d[6].delayMs-d[7].delayMs;
+  if(!d[a]||!d[b]) return null;
+  return d[a].delayMs-d[b].delayMs;
 }
-// Force ch7's level to match ch6 right now (button action for the divergence warning).
+// Force the second sub output's level to match the first right now (button action
+// for the divergence warning).
 function syncSubLevels(){
   if(!ST.xml){ toast('Load .afpx first','err'); return; }
+  if(SUB_CHANNELS.length<2){ toast('Only one sub channel in the current channel map','err'); return; }
   try{
     const doc=new DOMParser().parseFromString(ST.xml,'text/xml');
-    if(mirrorSubLevelInDoc(doc)){ commitXml(doc); saveSession(); renderStep(ST.currentStep); toast('Subwoofer 2 level synced to Subwoofer 1','ok'); }
+    if(mirrorSubLevelInDoc(doc)){ commitXml(doc); saveSession(); renderStep(ST.currentStep); toast(`${CH_NAMES[SUB_CHANNELS[1]]} level synced to ${CH_NAMES[SUB_CHANNELS[0]]}`,'ok'); }
     else toast('Could not find both sub Vol elements','err');
   }catch(e){ toast('Sync failed: '+e.message,'err'); }
 }
 function syncSubTiming(){
   if(!ST.xml){ toast('Load .afpx first','err'); return; }
+  if(SUB_CHANNELS.length<2){ toast('Only one sub channel in the current channel map','err'); return; }
+  const [a,b]=SUB_CHANNELS;
   const d=readAfpxDelays();
-  const before6=d[6]?.delayMs, before7=d[7]?.delayMs;
+  const beforeA=d[a]?.delayMs, beforeB=d[b]?.delayMs;
   const ok=window.confirm(
-    `Sync Subwoofer 2 timing to Subwoofer 1?\n\n`+
-    `Subwoofer 1: ${Number.isFinite(before6)?before6.toFixed(2):'?'} ms\n`+
-    `Subwoofer 2: ${Number.isFinite(before7)?before7.toFixed(2):'?'} ms\n\n`+
-    `This copies Subwoofer 1 delay and polarity to Subwoofer 2. Fronts and rears are not changed.`
+    `Sync ${CH_NAMES[b]} timing to ${CH_NAMES[a]}?\n\n`+
+    `${CH_NAMES[a]}: ${Number.isFinite(beforeA)?beforeA.toFixed(2):'?'} ms\n`+
+    `${CH_NAMES[b]}: ${Number.isFinite(beforeB)?beforeB.toFixed(2):'?'} ms\n\n`+
+    `This copies ${CH_NAMES[a]} delay and polarity to ${CH_NAMES[b]}. Other channels are not changed.`
   );
   if(!ok) return;
   try{
@@ -3306,7 +3447,7 @@ function syncSubTiming(){
       saveSession();
       renderStep(ST.currentStep);
       renderRail();
-      toast('Subwoofer 2 timing synced to Subwoofer 1. Export .afpx to save.','ok');
+      toast(`${CH_NAMES[b]} timing synced to ${CH_NAMES[a]}. Export .afpx to save.`,'ok');
     } else {
       toast('Could not find both sub timing slots','err');
     }
@@ -3355,7 +3496,7 @@ async function guidedLevelMatch(){
     await new Promise(r => setTimeout(r, 250));
   }
 
-  const ref = ST.levelReadings[2];
+  const ref = ST.levelReadings[refLevelChannel()];
   const readCount = LEVEL_CHANNELS.filter(c=>ST.levelReadings[c.on]).length;
   if(ref && readCount===LEVEL_CHANNELS.length){
     toast(`All ${LEVEL_CHANNELS.length} levels read — review the planned writes, then click Apply all trims.`, 'ok');
@@ -3511,14 +3652,6 @@ function tonalBalanceCard(ss){
 // combined sweeps (taken close together, all full-range-ish) from getting
 // mixed up with each other. nameHint is the human-readable suggestion shown
 // in the instructions.
-const COMBINED_PAIRS = [
-  {id:'frontL', channels:[0,2], label:'Front L: tweeter + midbass', mute:'Front L High + Front L Low', nameHint:'Combo FL', nameTag:'combo fl'},
-  {id:'frontR', channels:[1,3], label:'Front R: tweeter + midbass', mute:'Front R High + Front R Low', nameHint:'Combo FR', nameTag:'combo fr'},
-  {id:'frontLR', channels:[2,3], label:'Front L + R midbass (imaging)', mute:'Front L Low + Front R Low', band:[300,3000], nameHint:'Combo LR', nameTag:'combo lr'},
-  {id:'subMb', channels:[6,3], label:'Sub + Front R midbass (driver-seat bass integration — swap to Front L Low if your driver seat is on the left)', mute:'Subwoofer 1 + Front R Low', band:[40,160], nameHint:'Combo Sub', nameTag:'combo sub',
-   phaseHint:' For sub/midbass this is most often a phase/timing issue: try the sub polarity switch, nudge the sub delay, or the HELIX sub phase slider — re-take this sweep after each and keep whichever sums highest at the crossover. Do not EQ a sub/midbass null; you would just burn headroom into a cancellation.'},
-];
-
 function combinedPairBand(pair){
   if(pair.band) return pair.band;
   const hp=effectiveBand(pair.channels[0]).hp||2400;
@@ -4503,7 +4636,7 @@ function generateFullReportHtml(){
 
   let levelsPage='';
   if(levelsRead){
-    const refSpl=ST.levelReadings[2]?.spl;
+    const refSpl=ST.levelReadings[refLevelChannel()]?.spl;
     const rows=LEVEL_CHANNELS.map(ch=>{
       const r=ST.levelReadings[ch.on];
       const tf=(r&&refSpl!=null)?levelTrimFor(ch.on, refSpl):null;
@@ -4928,7 +5061,7 @@ async function measureAndEqChannel(on){
     ss.status = 'running';
     ss._rawCount = null;
     ss._refineDropped = null;
-    if(on===6) ST.subMirrored=false;
+    if(on===SUB_CHANNELS[0]) ST.subMirrored=false;
     renderRail();
     // Stop any continuous pink first — the measurement uses the same output device
     if(pinkContinuous){ pinkContinuous=false; await genStopAll().catch(_=>{}); renderStep(ST.currentStep); }
@@ -4965,8 +5098,8 @@ async function measureAndEqChannel(on){
       const res=runChannelEqRewless(on);
       saveSession(); renderRail(); renderStep(ST.currentStep); setEqProgress('', on);
       toast(res.ok?`${CH_NAMES[on]}: ${res.n} filter${res.n!==1?'s':''}`:`${CH_NAMES[on]} failed — ${errStr(res.error)}`, res.ok?'ok':'err');
-      // Auto-mirror sub 1 → sub 2 after successful sub EQ (always — ch7 mirrors ch6)
-      if(res.ok && on===6 && subsLinked() && ST.xml) mirrorSubToCh7();
+      // Auto-mirror sub 1 → sub 2 after successful sub EQ (if the channel map has two)
+      if(res.ok && on===SUB_CHANNELS[0] && subsLinked() && ST.xml) mirrorSubToCh7();
     }catch(e){
       ss.status='pending'; renderRail(); setEqProgress('', on);
       // An aborted fetch (Stop button) is a clean cancel, not an error
@@ -5412,8 +5545,8 @@ function rematchAllFromStored(){
     const r=runChannelEqRewless(c.channel);
     if(r&&r.ok) ok++; else fail++;
   }
-  // Re-mirror the sub to ch7 so the pair stays matched after a re-EQ.
-  if(subsLinked() && ST.xml){ const ss6=ST.stepState['ch6']; if(ss6&&ss6.status==='done'){ try{ ST.subMirrored=false; mirrorSubToCh7(); }catch(_){} } }
+  // Re-mirror the sub so the pair stays matched after a re-EQ.
+  if(subsLinked() && ST.xml){ const ssA=ST.stepState['ch'+SUB_CHANNELS[0]]; if(ssA&&ssA.status==='done'){ try{ ST.subMirrored=false; mirrorSubToCh7(); }catch(_){} } }
   saveSession();
   renderStep(ST.currentStep);
   toast(`Re-matched ${ok} driver${ok!==1?'s':''} to ${ST.targetName}${fail?` (${fail} failed)`:''}.`, fail?'warn':'ok');

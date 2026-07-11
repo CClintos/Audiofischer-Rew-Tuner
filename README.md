@@ -66,16 +66,27 @@ If you want more aggressive correction, that's a deliberate design tradeoff you 
 | `afpx-editor.html` | A separate, standalone REW-based `.afpx` editor tool (older, still functional, uses different endpoints). |
 | `pako.min.js` | Vendored zlib library, used to decompress/recompress `.afpx` files in-browser. |
 
-## Contributing / adapting to your DSP
+## Adapting to your own DSP / channel layout
 
-This was built and tested against a Helix P SIX DSP MK2, which has 8 fixed output channels (2x tweeter, 2x midbass, 2x rear, 2x sub-out). That layout is **not configurable through the UI** — it's defined in code as plain data, so you can adapt it without touching the app's logic:
+The app ships with the Helix P SIX DSP MK2's stock 8-channel layout (2× tweeter, 2× midbass, 2× rear, 2× sub-out) as the **default**, but the channel map is fully editable **from the UI, no code changes needed** — Setup step → **Channel mapping** panel → **Edit as JSON**.
 
-- `EQ_CHANNELS` (`tuning-session.html`, search for `const EQ_CHANNELS`) — the list of driver channels shown on the EQ step. Each entry is `{id, channel, label, phase, hint}` — add, remove, or relabel entries to match your own output count and naming.
-- `LEVEL_CHANNELS` (search for `const LEVEL_CHANNELS`) — same idea for the level-matching step, plus each channel's passband (`flo`/`fhi`) used for level averaging.
-- `CH_ROLE` (search for `const CH_ROLE`) — maps each channel number to a role (`tweeter`/`midbass`/`rear`/`sub`), which drives role-specific behavior like EQ band count limits, matching conservatism, and level-matching offsets.
-- `COMBINED_PAIRS` (search for `const COMBINED_PAIRS`) — optional pair-summing checks on the Verify step (e.g. tweeter+midbass acoustic sum). Edit or remove entries to match your speaker layout; the driver-seat sub/midbass integration pair in particular assumes a specific seating side and should be changed to match yours (or deleted if you don't run a sub/midbass blend check).
+Each channel entry is:
 
-If your DSP has more or fewer channels than 8 (e.g. a 3-way front stage, dual physical subs, no rear fill), edit these four lists — the rest of the app (matching, level logic, `.afpx` writing) reads from them generically and doesn't hardcode channel counts elsewhere. PRs to make this configurable via the UI instead of code are welcome.
+```json
+{"on": 2, "name": "Front L Low", "amp": "AMP Out C", "role": "midbass", "pair": 3, "flo": 200, "fhi": 1600, "isRef": true, "levelOffsetDb": 0}
+```
+
+- `on` — the DSP output channel number (must match the channel numbering in your `.afpx`).
+- `name` — display label.
+- `role` — `tweeter` / `midbass` / `rear` / `sub`. Drives EQ band-count limits, target-curve pass-band, and matching conservatism for that channel.
+- `pair` — its L/R partner's channel number (used for polarity/balance checks), or omit if it has none.
+- `flo`/`fhi` — the Hz passband used for level-matching that channel.
+- `isRef` — `true` on exactly one channel; every other channel's level is matched against it.
+- `levelOffsetDb` — a fixed house offset from the reference (e.g. rear fill sits ~−10 dB below the front stage).
+
+Paste in as many or as few entries as your DSP has (a 3-way front stage, dual physical subs, no rear fill, 4 output channels total — all fine), click **Apply channel map**, and every step (Levels, EQ, Verify, `.afpx` read/write) picks it up immediately. **Set this once, before you start Levels/EQ** — changing it after you've already measured channels can orphan that channel's stored data, since it's keyed to the channel number.
+
+The optional pair-summing checks on the Verify step (`combinedPairs`, e.g. tweeter+midbass acoustic sum) are edited alongside the channel map in the same JSON panel, or can just be left empty if they don't apply to your layout.
 
 **Microphone calibration is never baked in** — you load your mic's calibration file(s) through the Setup step each session; nothing is hardcoded to a specific mic serial number or calibration curve.
 
