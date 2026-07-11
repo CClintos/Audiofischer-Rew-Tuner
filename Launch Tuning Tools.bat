@@ -65,11 +65,10 @@ if exist "C:\Program Files (x86)\Audiotec Fischer\DSP PC-Tool 4.80b\DSP PC-Tool.
     set PCTOOL_ARG=--pctool "C:\Program Files (x86)\Audiotec Fischer\DSP PC-Tool 4.80b\DSP PC-Tool.exe"
 )
 
-:: Open browser apps first (they open instantly)
-echo  Opening apps in browser...
+:: Open the tuning app in browser (instant). afpx-editor.html is a separate,
+:: optional standalone tool -- open it manually from this folder if you need it.
+echo  Opening app in browser...
 if exist %SESSION% start "" %SESSION%
-timeout /t 1 /nobreak >nul
-if exist %EDITOR% start "" %EDITOR%
 
 echo.
 echo  ====================================================
