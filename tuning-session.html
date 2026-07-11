@@ -345,45 +345,151 @@ function rebuildChannelConfig(){
 
 // ── CHANNEL MAP EDITOR (Setup step) ─────────────────────────────────────────
 // Lets anyone adapt the app to a DSP with a different channel count/role/wiring
-// than the stock Helix P SIX 8-channel default, without editing code. Edited as
-// JSON rather than a bespoke table UI -- one schema, easy to validate, easy to
-// share/back up a known-good mapping as a snippet.
+// than the stock Helix P SIX 8-channel default, without editing code.
+//
+// The .afpx only tells us WHICH channel numbers exist (one <OC ON="N"> per
+// output) -- it has no idea what driver is wired to each one, so role/name/
+// pairing can never be fully auto-detected. What IS worth automating: reading
+// the channel COUNT/numbering from the file so the user isn't guessing how
+// many rows to create, and reusing known-good defaults for any channel number
+// that matches the stock layout. importChannelMapFromAfpx() does that; the
+// user only has to fix labels/roles for channels that don't match the P SIX
+// convention, instead of typing the whole map from scratch.
+//
+// Editing itself is a plain form (name/role/pair/band/ref per row), not raw
+// JSON -- _cmDraft holds the in-progress edit; row inputs mutate it directly
+// (no re-render needed, the input already shows what was typed); only
+// structural changes (add/remove/import/reset) re-render the table. "Apply
+// channel map" commits _cmDraft to ST.channelMap. A collapsed "Edit as JSON"
+// stays available underneath for power users / sharing a config as text.
+let _cmDraft = null;
+function cmDraft(){
+  if(!_cmDraft) _cmDraft = JSON.parse(JSON.stringify((ST.channelMap && ST.channelMap.length) ? ST.channelMap : DEFAULT_CHANNEL_MAP));
+  return _cmDraft;
+}
+// Which output channel numbers actually have an <OC> element in the loaded
+// .afpx. Doesn't tell us role/name/pairing -- just the count and numbering.
+function afpxChannelNumbers(){
+  if(!ST.xml) return null;
+  try{
+    const doc=new DOMParser().parseFromString(ST.xml,'text/xml');
+    return [...doc.querySelectorAll('OC[ON]')].map(oc=>parseInt(oc.getAttribute('ON'),10))
+      .filter(n=>Number.isFinite(n)).sort((a,b)=>a-b);
+  }catch(_){ return null; }
+}
+function importChannelMapFromAfpx(){
+  const detected=afpxChannelNumbers();
+  if(!detected){ toast('Load an .afpx first (top bar)','err'); return; }
+  if(!detected.length){ toast('No output channels found in this .afpx','err'); return; }
+  const known=new Map(DEFAULT_CHANNEL_MAP.map(c=>[c.on,c]));
+  const existing=new Map(cmDraft().map(c=>[c.on,c]));
+  const next=detected.map(on=>{
+    // Prefer whatever's already in the draft (keeps any edits the user made),
+    // then fall back to the stock P SIX entry for that channel number, then a
+    // generic stub the user has to fill in themselves.
+    if(existing.has(on)) return existing.get(on);
+    if(known.has(on)) return {...known.get(on)};
+    return {on, name:`Channel ${on}`, amp:'', role:'midbass', pair:null, flo:200, fhi:1600, isRef:false, levelOffsetDb:0};
+  });
+  if(!next.some(c=>c.isRef)) next[0].isRef=true;
+  _cmDraft=next;
+  renderStep(ST.currentStep);
+  const unknown=detected.filter(on=>!known.has(on) && !existing.has(on));
+  toast(`Imported ${detected.length} channel${detected.length!==1?'s':''} from the .afpx${unknown.length?` — ${unknown.length} need a name/role (not in the stock P SIX layout)`:''}`, unknown.length?'warn':'ok');
+}
+function cmAddRow(){
+  const d=cmDraft();
+  const maxOn=d.length?Math.max(...d.map(c=>c.on)):-1;
+  d.push({on:maxOn+1, name:`Channel ${maxOn+1}`, amp:'', role:'midbass', pair:null, flo:200, fhi:1600, isRef:false, levelOffsetDb:0});
+  renderStep(ST.currentStep);
+}
+function cmRemoveRow(on){
+  _cmDraft=cmDraft().filter(c=>c.on!==on);
+  renderStep(ST.currentStep);
+}
+function cmSetField(on, field, value){
+  const row=cmDraft().find(c=>c.on===on);
+  if(!row) return;
+  if(field==='pair') row.pair = value===''?null:Number(value);
+  else if(field==='flo'||field==='fhi'||field==='levelOffsetDb') row[field]=parseFloat(value)||0;
+  else if(field==='on') row.on=parseInt(value,10);
+  else row[field]=value;
+}
+function cmSetRef(on){
+  cmDraft().forEach(c=>{ c.isRef = (c.on===on); });
+}
 function renderChannelMapPanel(){
-  const map=(ST.channelMap && ST.channelMap.length) ? ST.channelMap : DEFAULT_CHANNEL_MAP;
+  const d=cmDraft();
   const isCustom = !!(ST.channelMap && ST.channelMap.length);
-  const rows=map.map(c=>`<tr>
-    <td style="padding:3px 8px;font-family:var(--mono);font-size:11px">${c.on}</td>
-    <td style="padding:3px 8px;font-size:12px">${c.name}</td>
-    <td style="padding:3px 8px;font-family:var(--mono);font-size:11px;color:var(--ink3)">${c.role}</td>
-    <td style="padding:3px 8px;font-family:var(--mono);font-size:11px;color:var(--ink3)">${c.flo}–${c.fhi} Hz</td>
-    <td style="padding:3px 8px;font-family:var(--mono);font-size:11px;color:var(--ink3)">${c.isRef?'ref':''}</td>
+  const nameOf=on=>{ const c=d.find(x=>x.on===on); return c?c.name:('ch'+on); };
+  const rows=d.map(c=>`<tr>
+    <td style="padding:4px 6px;font-family:var(--mono);font-size:11px;color:var(--ink3)">${c.on}</td>
+    <td style="padding:4px 6px"><input value="${(c.name||'').replace(/"/g,'&quot;')}" oninput="cmSetField(${c.on},'name',this.value)" style="width:120px;background:var(--bg2);border:1px solid var(--line);color:var(--ink);border-radius:4px;padding:4px 6px;font-size:12px"></td>
+    <td style="padding:4px 6px">
+      <select onchange="cmSetField(${c.on},'role',this.value)" style="background:var(--bg2);border:1px solid var(--line);color:var(--ink);border-radius:4px;padding:4px 6px;font-size:11px">
+        ${['tweeter','midbass','rear','sub'].map(r=>`<option value="${r}" ${c.role===r?'selected':''}>${r}</option>`).join('')}
+      </select>
+    </td>
+    <td style="padding:4px 6px">
+      <select onchange="cmSetField(${c.on},'pair',this.value)" style="background:var(--bg2);border:1px solid var(--line);color:var(--ink);border-radius:4px;padding:4px 6px;font-size:11px">
+        <option value="" ${c.pair==null?'selected':''}>— none —</option>
+        ${d.filter(o=>o.on!==c.on).map(o=>`<option value="${o.on}" ${c.pair===o.on?'selected':''}>${o.name} (${o.on})</option>`).join('')}
+      </select>
+    </td>
+    <td style="padding:4px 6px;white-space:nowrap">
+      <input type="number" value="${c.flo}" oninput="cmSetField(${c.on},'flo',this.value)" style="width:56px;background:var(--bg2);border:1px solid var(--line);color:var(--ink);border-radius:4px;padding:4px 4px;font-size:11px;font-family:var(--mono)">–<input type="number" value="${c.fhi}" oninput="cmSetField(${c.on},'fhi',this.value)" style="width:56px;background:var(--bg2);border:1px solid var(--line);color:var(--ink);border-radius:4px;padding:4px 4px;font-size:11px;font-family:var(--mono)"> Hz
+    </td>
+    <td style="padding:4px 6px;text-align:center"><input type="radio" name="cmRef" ${c.isRef?'checked':''} onchange="cmSetRef(${c.on})" title="Level-matching reference channel"></td>
+    <td style="padding:4px 6px"><button class="btn sm" onclick="cmRemoveRow(${c.on})" title="Remove channel">×</button></td>
   </tr>`).join('');
   return `<div class="inst-card">
     <div class="inst-hdr"><div class="inst-num">04</div><div class="inst-title-txt">Channel mapping ${isCustom?'<span style="color:var(--amber);font-size:11px;font-weight:normal">(customized)</span>':'<span style="color:var(--ink3);font-size:11px;font-weight:normal">(stock P SIX 8-channel default)</span>'}</div></div>
     <div class="inst-body">
-      Every output channel this app knows about — number, name, role, and level-matching passband — comes from this table, not from your loaded <code>.afpx</code>. If your DSP has a different channel count or wiring than the stock 8-channel Helix P SIX layout (2× tweeter, 2× midbass, 2× rear, 2× sub), edit it here.
+      Every output channel this app knows about — number, name, role, and level-matching passband — comes from this table. If your DSP has a different channel count or wiring than the stock 8-channel Helix P SIX layout (2× tweeter, 2× midbass, 2× rear, 2× sub), edit it here.
+      <div class="indent" style="margin:6px 0">
+        <button class="btn" onclick="importChannelMapFromAfpx()" ${ST.xml?'':'disabled'} title="${ST.xml?'':'Load an .afpx first'}">Import channels from loaded .afpx</button>
+        <span style="font-size:11px;color:var(--ink3);margin-left:6px">Reads which channel numbers exist in your file and fills in known names/roles for anything matching the stock layout — you still need to set name/role for anything that doesn't.</span>
+      </div>
       <table style="width:100%;border-collapse:collapse;margin:8px 0">
         <thead><tr style="color:var(--ink3);font-size:10px;text-transform:uppercase">
-          <th style="text-align:left;padding:3px 8px">Ch</th><th style="text-align:left;padding:3px 8px">Name</th>
-          <th style="text-align:left;padding:3px 8px">Role</th><th style="text-align:left;padding:3px 8px">Level band</th>
-          <th style="text-align:left;padding:3px 8px"></th>
+          <th style="text-align:left;padding:4px 6px">Ch</th><th style="text-align:left;padding:4px 6px">Name</th>
+          <th style="text-align:left;padding:4px 6px">Role</th><th style="text-align:left;padding:4px 6px">L/R pair</th>
+          <th style="text-align:left;padding:4px 6px">Level band</th><th style="text-align:left;padding:4px 6px">Ref</th><th></th>
         </tr></thead>
         <tbody>${rows}</tbody>
       </table>
-      <details ${isCustom?'':''}>
-        <summary style="cursor:pointer;font-size:11px;color:var(--ink2)">Edit as JSON</summary>
+      <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;align-items:center">
+        <button class="btn" onclick="cmAddRow()">+ Add channel</button>
+        <button class="btn prim" onclick="applyChannelMap()">Apply channel map</button>
+        <button class="btn" onclick="resetChannelMapDefault()">Reset to P SIX default</button>
+      </div>
+      <div class="indent" style="margin-top:6px;color:var(--amber);font-size:11px">⚠ Changing this after you've already measured/EQ'd channels can orphan that per-channel data (it's keyed to the channel number). Best set once, at the start, before Levels/EQ.</div>
+      <details>
+        <summary style="cursor:pointer;font-size:11px;color:var(--ink2);margin-top:8px">Advanced: edit/paste as JSON</summary>
         <div style="margin-top:8px">
-          <div class="indent" style="margin-bottom:6px">Each entry: <code>on</code> (DSP output channel number), <code>name</code>, <code>amp</code> (optional label), <code>role</code> (<code>tweeter</code>/<code>midbass</code>/<code>rear</code>/<code>sub</code> — controls EQ band limits and matching behavior), <code>pair</code> (its L/R partner's channel number, or omit if none), <code>flo</code>/<code>fhi</code> (Hz passband used for level matching), <code>isRef</code> (true for exactly one channel — every other channel's level is matched to it), <code>levelOffsetDb</code> (house offset from the reference, e.g. rear fill runs ~−10 dB).</div>
-          <textarea id="channelMapJson" spellcheck="false" style="width:100%;height:160px;background:var(--bg2);border:1px solid var(--line);color:var(--ink);border-radius:4px;padding:8px;font-family:var(--mono);font-size:11px;box-sizing:border-box">${JSON.stringify(map,null,2)}</textarea>
-          <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">
-            <button class="btn prim" onclick="applyChannelMapJson()">Apply channel map</button>
-            <button class="btn" onclick="resetChannelMapDefault()">Reset to P SIX default</button>
-          </div>
-          <div class="indent" style="margin-top:6px;color:var(--amber);font-size:11px">⚠ Changing this after you've already measured/EQ'd channels can orphan that per-channel data (it's keyed to the channel number). Best set once, at the start, before Levels/EQ.</div>
+          <div class="indent" style="margin-bottom:6px">Same fields as the table above, as raw JSON — handy for copy-pasting a known-good config. Editing here overrides the table on Apply.</div>
+          <textarea id="channelMapJson" spellcheck="false" style="width:100%;height:140px;background:var(--bg2);border:1px solid var(--line);color:var(--ink);border-radius:4px;padding:8px;font-family:var(--mono);font-size:11px;box-sizing:border-box">${JSON.stringify(d,null,2)}</textarea>
+          <button class="btn sm" style="margin-top:6px" onclick="applyChannelMapJson()">Apply JSON</button>
         </div>
       </details>
     </div>
   </div>`;
+}
+function applyChannelMap(){
+  const parsed=cmDraft();
+  if(!parsed.length){ toast('Channel map must have at least one channel','err'); return; }
+  for(const c of parsed){
+    if(typeof c.on!=='number' || !c.name || !c.role){ toast('Every channel needs at least a number, name, and role','err'); return; }
+  }
+  if(!parsed.some(c=>c.isRef)) parsed[0].isRef=true;
+  ST.channelMap=JSON.parse(JSON.stringify(parsed));
+  _cmDraft=null;
+  rebuildChannelConfig();
+  ST.stepState = Object.fromEntries([...STEPS,...EQ_CHANNELS].map(s=>[s.id, ST.stepState[s.id]||defaultChannelState()]));
+  saveSession();
+  renderRail();
+  renderStep(ST.currentStep);
+  toast(`Channel map applied — ${parsed.length} channels`,'ok');
 }
 function applyChannelMapJson(){
   const el=document.getElementById('channelMapJson');
@@ -395,18 +501,14 @@ function applyChannelMapJson(){
     if(typeof c.on!=='number' || !c.name || !c.role){ toast('Each entry needs at least on (number), name, role','err'); return; }
   }
   if(!parsed.some(c=>c.isRef)){ toast('Warning: no channel marked isRef:true — level matching needs one reference channel','warn'); }
-  ST.channelMap=parsed;
-  rebuildChannelConfig();
-  ST.stepState = Object.fromEntries([...STEPS,...EQ_CHANNELS].map(s=>[s.id, ST.stepState[s.id]||defaultChannelState()]));
-  saveSession();
-  renderRail();
-  renderStep(ST.currentStep);
-  toast(`Channel map applied — ${parsed.length} channels`,'ok');
+  _cmDraft=parsed;
+  applyChannelMap();
 }
 function resetChannelMapDefault(){
   if(!confirm('Reset to the stock P SIX 8-channel default? Your custom mapping will be discarded.')) return;
   ST.channelMap=null;
   ST.combinedPairs=null;
+  _cmDraft=null;
   rebuildChannelConfig();
   ST.stepState = Object.fromEntries([...STEPS,...EQ_CHANNELS].map(s=>[s.id, ST.stepState[s.id]||defaultChannelState()]));
   saveSession();
