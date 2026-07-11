@@ -11,10 +11,16 @@ No cloud service, no account, no telemetry. Everything runs locally: a small Pyt
 - **Target curve presets** — built-in curves you can switch between and re-match against your *already-captured* measurements (no re-measuring needed).
 - **Verify/review step** — whole-system tonal balance check, plus optional pair-summing checks (e.g. tweeter+midbass, L+R) to catch destructive interference that EQ can't fix and delay/polarity should.
 - **Direct `.afpx` read/write** — loads your exported Helix tune file, patches in the computed filters, and re-exports it, so you import a single file back into PC-Tool.
+- **Time alignment (⚠ experimental — see below)** — an acoustic chirp-reference measurement step that also attempts phase alignment at each crossover.
 
-## What it does NOT do
+## ⚠ Time alignment is mostly non-functional — use PC-Tool's ATM instead
 
-- **No acoustic time alignment.** Earlier versions of this project experimented with chirp-based acoustic time alignment as a replacement for PC-Tool's built-in ATM (Automatic Time Measurement). In practice it did not prove reliably repeatable, so it was removed. **Use PC-Tool's own ATM feature for time alignment**, then use this tool for levels/EQ afterward.
+This app includes a "Time alignment" step that measures each driver's arrival time via a chirp-reference capture and tries to align phase at the crossovers. **In real-world testing this has proven unreliable**: repeat captures of the exact same setup (mic held still, engine off) produced noticeably different arrival-time results, and this non-repeatability was severe enough on bass drivers to produce a clearly wrong alignment (a subwoofer localizing to the wrong end of the car) compared to simply using PC-Tool's built-in ATM.
+
+A partial fix (averaging multiple repeat captures and reporting the spread) was added, but the feature has **not been validated as reliably correct** and should be treated as experimental / for tinkerers only, not as a trustworthy replacement for ATM. It was actually removed from this project once for exactly this reason, then reinstated for anyone who wants to experiment with it or extend it further.
+
+**Recommendation: use PC-Tool's own ATM (or a tape-measure/distance calculation) for time alignment, then use this app for levels and EQ only.** If you do try the built-in Time alignment step, treat every result with suspicion — cross-check it by ear, and don't trust a low-coherence phase-align result at face value (the UI flags this, but read the flag).
+
 - **No VCP / global EQ emulation.** If your DSP model lacks VCP (Virtual Channel Processing), this tool applies filters via the normal per-channel input/output EQ instead — same end result if you're not band-limited.
 
 ## Requirements
@@ -42,9 +48,10 @@ The app walks you through these steps in order:
 1. **Setup** — audio devices, mic calibration, target curve selection.
 2. **Levels** — pink-noise level matching across all drivers.
 3. **EQ** — solo each driver, measure it, and let the matcher compute a filter set against your target curve. Repeat for every driver (front tweeters, midbass, rear, sub).
-4. **Verify** — review the whole-system tonal balance, run any pair-summing checks you want, and export the finished `.afpx`.
+4. **Time alignment** — ⚠ experimental, see the warning above. Recommended: skip this step and use PC-Tool's ATM instead.
+5. **Verify** — review the whole-system tonal balance, run any pair-summing checks you want, and export the finished `.afpx`.
 
-Import the exported `.afpx` back into PC-Tool, do a final listen, and use PC-Tool's own ATM for time alignment if you haven't already.
+Import the exported `.afpx` back into PC-Tool, do a final listen, and use PC-Tool's own ATM for time alignment (see the warning above for why).
 
 ## A note on the EQ matching algorithm
 
