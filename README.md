@@ -68,7 +68,16 @@ If you want more aggressive correction, that's a deliberate design tradeoff you 
 
 ## Contributing / adapting to your DSP
 
-This was built and tested against a Helix P SIX DSP MK2 with 8 channels (2x tweeter, 2x midbass, 2x rear, 2x sub-out). If your DSP has a different channel layout, you'll need to adjust the channel list and any pair-summing definitions in `tuning-session.html` to match your setup. PRs welcome.
+This was built and tested against a Helix P SIX DSP MK2, which has 8 fixed output channels (2x tweeter, 2x midbass, 2x rear, 2x sub-out). That layout is **not configurable through the UI** — it's defined in code as plain data, so you can adapt it without touching the app's logic:
+
+- `EQ_CHANNELS` (`tuning-session.html`, search for `const EQ_CHANNELS`) — the list of driver channels shown on the EQ step. Each entry is `{id, channel, label, phase, hint}` — add, remove, or relabel entries to match your own output count and naming.
+- `LEVEL_CHANNELS` (search for `const LEVEL_CHANNELS`) — same idea for the level-matching step, plus each channel's passband (`flo`/`fhi`) used for level averaging.
+- `CH_ROLE` (search for `const CH_ROLE`) — maps each channel number to a role (`tweeter`/`midbass`/`rear`/`sub`), which drives role-specific behavior like EQ band count limits, matching conservatism, and level-matching offsets.
+- `COMBINED_PAIRS` (search for `const COMBINED_PAIRS`) — optional pair-summing checks on the Verify step (e.g. tweeter+midbass acoustic sum). Edit or remove entries to match your speaker layout; the driver-seat sub/midbass integration pair in particular assumes a specific seating side and should be changed to match yours (or deleted if you don't run a sub/midbass blend check).
+
+If your DSP has more or fewer channels than 8 (e.g. a 3-way front stage, dual physical subs, no rear fill), edit these four lists — the rest of the app (matching, level logic, `.afpx` writing) reads from them generically and doesn't hardcode channel counts elsewhere. PRs to make this configurable via the UI instead of code are welcome.
+
+**Microphone calibration is never baked in** — you load your mic's calibration file(s) through the Setup step each session; nothing is hardcoded to a specific mic serial number or calibration curve.
 
 ## License
 
