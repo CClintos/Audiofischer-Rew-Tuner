@@ -298,6 +298,15 @@ const DEFAULT_COMBINED_PAIRS = [
    phaseHint:' For sub/midbass this is most often a phase/timing issue: try the sub polarity switch, nudge the sub delay, or the HELIX sub phase slider — re-take this sweep after each and keep whichever sums highest at the crossover. Do not EQ a sub/midbass null; you would just burn headroom into a cancellation.'},
 ];
 let COMBINED_PAIRS = [];
+// Time-alignment crossover-phase refinement pairs (adj gets delayed/inverted to
+// match anchor). Same user-editable pattern as DEFAULT_COMBINED_PAIRS above
+// (ST.taRefine, edited in the same Setup JSON panel); default = stock P SIX pairing.
+const DEFAULT_TA_REFINE = [
+  {adj:0, anchor:2, def:2400, label:'L tweeter ↔ L midbass'},
+  {adj:1, anchor:3, def:2400, label:'R tweeter ↔ R midbass'},
+  {adj:6, anchor:2, def:80,   label:'Sub ↔ midbass (L)'},
+];
+let TA_REFINE = [];
 let CH_NAMES={}, AMP_NAMES={}, CH_ROLE={}, CH_PAIR={}, SUB_CHANNELS=[];
 function rebuildChannelConfig(){
   const map = (ST.channelMap && ST.channelMap.length) ? ST.channelMap : DEFAULT_CHANNEL_MAP;
@@ -322,6 +331,16 @@ function rebuildChannelConfig(){
   const src=(ST.combinedPairs && ST.combinedPairs.length) ? ST.combinedPairs : DEFAULT_COMBINED_PAIRS;
   const validOn=new Set(map.map(c=>c.on));
   COMBINED_PAIRS = src.filter(p=>p.channels.every(on=>validOn.has(on)));
+  // Same drop-if-missing rule for the time-align phase-refinement pairs.
+  const taSrc=(ST.taRefine && ST.taRefine.length) ? ST.taRefine : DEFAULT_TA_REFINE;
+  TA_REFINE = taSrc.filter(p=>validOn.has(p.adj) && validOn.has(p.anchor));
+  // Default reference driver: the first tweeter (or rear) channel fed from the
+  // optical R side of the map, since the chirp is always emitted on R — falls
+  // back to the lowest channel number if nothing matches.
+  if(ST.taRef==null || !validOn.has(ST.taRef)){
+    const pick = map.find(c=>(c.role==='tweeter'||c.role==='rear') && c.on%2===1) || map.find(c=>c.role==='tweeter') || map[0];
+    ST.taRef = pick ? pick.on : null;
+  }
 }
 
 // ── CHANNEL MAP EDITOR (Setup step) ─────────────────────────────────────────
@@ -418,7 +437,7 @@ const STEPS = [
    type:'eq'},
 
   {id:'timealign', label:'Time alignment', phase:'TIME ALIGN', channel:null,
-   desc:'Measure (or estimate) each driver\'s distance to your ear and let the app compute + write the delays. Simple geometry, not an acoustic measurement — no mic or capture needed. Comes after EQ so time alignment doesn\'t get re-measured against a system that\'s about to change.',
+   desc:'Acoustic chirp-reference measurement + phase alignment at each crossover — needs a laptop wired into a DSP input (optical/AUX). Beats PC-Tool\'s ATM by also aligning phase, not just gross arrival time. Optional: skip if you\'d rather use ATM.',
    type:'timealign'},
 
   {id:'sum', label:'System sum', phase:'VERIFY', channel:null,
@@ -981,8 +1000,14 @@ const ST = {
   _devices: null,       // cached /sd/devices list (not persisted)
   channelMap: null,     // null = use DEFAULT_CHANNEL_MAP (stock P SIX 8-ch layout); set via the Setup step's Channel mapping panel to adapt to a different DSP/wiring
   combinedPairs: null,  // null = use DEFAULT_COMBINED_PAIRS; edited alongside channelMap
-  taDistances: {},      // on -> distance to ear (cm), Time alignment step
-  taApplied: false,     // true once computed delays have been written to the loaded .afpx
+  taRefine: null,       // null = use DEFAULT_TA_REFINE; edited alongside channelMap
+  // on -> {relMs, relSamples, polarity, irB64, irLen, irPeak, irFs, chirpSharpness,
+  // confidence, repeats, repeatSpreadMs, warnings, capturedAt}
+  taResults: {},
+  taRef: null,           // reference DRIVER (plays the chirp); set by rebuildChannelConfig()
+  phaseAlign: {},        // 'adj>anchor' -> {delayMs, invert, sumGainDb, coherence, fxo, ...}
+  taDelayBasis: 'active', // 'active' = old .afpx delays were ON during measurement (compensate); 'zeroed' = measured arrivals are already physical
+  taApplied: false,      // true once computed delays have been written to the loaded .afpx
 };
 rebuildChannelConfig(); // populate CH_NAMES/EQ_CHANNELS/etc. from the default map before first render
 
@@ -1035,7 +1060,11 @@ function saveSession(){
       verifyEqLoaded: ST.verifyEqLoaded,
       channelMap: ST.channelMap,
       combinedPairs: ST.combinedPairs,
-      taDistances: ST.taDistances,
+      taRefine: ST.taRefine,
+      taResults: ST.taResults,
+      taRef: ST.taRef,
+      phaseAlign: ST.phaseAlign,
+      taDelayBasis: ST.taDelayBasis,
       taApplied: ST.taApplied,
       savedAt: Date.now(),
     }));
@@ -1100,7 +1129,11 @@ function loadSessionFromStorage(){
     if(typeof d.exclusive==='boolean') ST.exclusive=d.exclusive;
     if(typeof d.matcherStrategy==='string') ST.matcherStrategy=d.matcherStrategy;
     if(typeof d.verifyEqLoaded==='boolean') ST.verifyEqLoaded=d.verifyEqLoaded;
-    if(d.taDistances) ST.taDistances=d.taDistances;
+    if(d.taRefine) ST.taRefine=d.taRefine;
+    if(d.taResults) ST.taResults=d.taResults;
+    if(typeof d.taRef==='number') ST.taRef=d.taRef;
+    if(d.phaseAlign) ST.phaseAlign=d.phaseAlign;
+    if(d.taDelayBasis) ST.taDelayBasis=d.taDelayBasis;
     if(typeof d.taApplied==='boolean') ST.taApplied=d.taApplied;
     toast('Restored saved session from '+new Date(d.savedAt||Date.now()).toLocaleString(),'ok');
   }catch(e){ /* corrupted -- ignore and start fresh */ }
@@ -1119,9 +1152,13 @@ function clearSession(){
   ST.currentStep = 0;
   ST.channelMap = null;
   ST.combinedPairs = null;
-  rebuildChannelConfig();
-  ST.taDistances = {};
+  ST.taRefine = null;
+  ST.taResults = {};
+  ST.taRef = null;
+  ST.phaseAlign = {};
+  ST.taDelayBasis = 'active';
   ST.taApplied = false;
+  rebuildChannelConfig(); // picks a default ST.taRef now that it's null
   ST.stepState = Object.fromEntries([...STEPS,...EQ_CHANNELS].map(s=>[s.id,defaultChannelState()]));
   ST.xml = null;
   ST.xmlHeader = null;
@@ -1200,7 +1237,11 @@ function exportSessionHtml(){
     targetName: ST.targetName,
     channelMap: ST.channelMap,
     combinedPairs: ST.combinedPairs,
-    taDistances: ST.taDistances,
+    taRefine: ST.taRefine,
+    taResults: ST.taResults,
+    taRef: ST.taRef,
+    phaseAlign: ST.phaseAlign,
+    taDelayBasis: ST.taDelayBasis,
     taApplied: ST.taApplied,
     savedAt: Date.now(),
   };
@@ -1235,6 +1276,7 @@ function loadEmbeddedSession(){
     const d=JSON.parse(el.textContent);
     if(d.channelMap) ST.channelMap=d.channelMap;
     if(d.combinedPairs) ST.combinedPairs=d.combinedPairs;
+    if(d.taRefine) ST.taRefine=d.taRefine;
     rebuildChannelConfig();
     if(d.stepState){
       ST.stepState=d.stepState;
@@ -1274,7 +1316,10 @@ function loadEmbeddedSession(){
     if(typeof d.mmmExternal==='boolean') ST.mmmExternal=d.mmmExternal;
     if(typeof d.levelToTarget==='boolean') ST.levelToTarget=d.levelToTarget;
     if(typeof d.verifyEqLoaded==='boolean') ST.verifyEqLoaded=d.verifyEqLoaded;
-    if(d.taDistances) ST.taDistances=d.taDistances;
+    if(d.taResults) ST.taResults=d.taResults;
+    if(typeof d.taRef==='number') ST.taRef=d.taRef;
+    if(d.phaseAlign) ST.phaseAlign=d.phaseAlign;
+    if(d.taDelayBasis) ST.taDelayBasis=d.taDelayBasis;
     if(typeof d.taApplied==='boolean') ST.taApplied=d.taApplied;
     saveSession();
     toast('Loaded saved tuning session from '+new Date(d.savedAt||Date.now()).toLocaleString(),'ok');
@@ -1385,8 +1430,8 @@ function renderRail(){
     } else if(step.type==='verify'){
       statusTxt=isDone?'✓ Done':ST.stepState['sum']?.status==='running'?'⟳ Measuring':'';
     } else if(step.type==='timealign'){
-      const n=Object.keys(ST.taDistances||{}).length;
-      statusTxt=isDone?'✓ Applied':n?`${n}/${Object.keys(CH_NAMES).length} entered`:'';
+      const n=Object.keys(ST.taResults||{}).length;
+      statusTxt=isDone?'✓ Applied':n?`${n}/${TA_MEASURE().length} measured`:'';
     }
     node.innerHTML=`<div class="sn-dot"></div><div class="sn-info"><div class="sn-ch">${chLabel}</div><div class="sn-name">${step.label}</div><div class="sn-status" style="color:${isDone?'var(--grn)':'var(--ink3)'}">${statusTxt}</div></div>`;
     // Steps are freely clickable in any order — the recommended order is shown as
@@ -2742,144 +2787,343 @@ function renderHardwarePanel(mode='full', stepType){
   </div>`;
 }
 
-// ── TIME ALIGNMENT (distance-based) ─────────────────────────────────────────
-// Simple geometry, not an acoustic measurement: you supply each driver's
-// distance to your ear (tape measure or estimate), the app converts the
-// spread into delays and writes them to the .afpx. No mic capture, no
-// repeatability problems -- deliberately re-added in this simpler form after
-// an earlier acoustic chirp-based version proved unreliable and was removed;
-// this one has no measurement step to be unreliable.
-const SPEED_OF_SOUND_CM_PER_MS = 34.3; // 343 m/s
-function readCurrentDelayMs(on){
-  if(!ST.xml) return null;
-  try{
-    const doc = new DOMParser().parseFromString(ST.xml,'text/xml');
-    const oc = doc.querySelector(`OC[ON="${on}"]`);
-    const t = oc?.querySelector('T');
-    const v = t?.getAttribute('T');
-    if(v===null||v===undefined||v==='') return null;
-    return parseFloat(v)/100;
-  }catch(_){ return null; }
+// ── TIME ALIGNMENT (acoustic, chirp-reference) ──────────────────────────────
+// Beats a factory ATM/distance-tape method: measures REAL relative arrival
+// times AND aligns phase at each crossover (sub<->midbass, midbass<->tweeter),
+// then writes delays + polarity into the .afpx. Needs a laptop feeding a real
+// DSP input (optical/AUX) -- see the routing card in renderTimeAlignStep.
+// TA_REFINE/TA_MEASURE are user-editable (ST.taRefine, JSON panel on Setup,
+// same pattern as combinedPairs) so this adapts to a non-stock channel map;
+// they default to the stock 8-channel P SIX pairing (see DEFAULT_TA_REFINE,
+// declared with DEFAULT_CHANNEL_MAP near the top of the file).
+function taMsToSamples(ms){ return Math.round(ms*DSP_SR/1000); }
+// Every measured channel except a second/mirrored sub output (SUB_CHANNELS[1],
+// if present) -- that one is written by mirroring, never measured directly.
+function TA_MEASURE(){
+  const skip = SUB_CHANNELS.length>=2 ? SUB_CHANNELS[1] : null;
+  return taChannels().filter(on=>on!==skip);
 }
 function taChannels(){ return Object.keys(CH_NAMES).map(Number).sort((a,b)=>a-b); }
-function applyTimeAlignment(){
-  if(!ST.xml){toast('Load .afpx first','err');return;}
-  const dists = ST.taDistances||{};
-  const chans = taChannels();
-  if(chans.some(on=>dists[on]==null||isNaN(dists[on]))){toast('Enter a distance for every channel first','err');return;}
-  const maxDist = Math.max(...chans.map(on=>dists[on]));
+
+// Crossover frequency for a refinement pair, read from the .afpx: tweeter HP ≈
+// midbass LP; sub LP ≈ midbass HP. Geometric mean of whatever cutoffs are present.
+function taCrossover(adj, anchor){
+  const ar=CH_ROLE[adj];
+  const da=detectCrossover(adj), dn=detectCrossover(anchor);
+  const cands=[];
+  if(ar==='tweeter'){ if(da.hp) cands.push(da.hp); if(dn.lp) cands.push(dn.lp); }
+  else if(ar==='sub'){ if(da.lp) cands.push(da.lp); if(dn.hp) cands.push(dn.hp); }
+  if(!cands.length) return null;
+  return Math.round(Math.exp(cands.reduce((s,x)=>s+Math.log(x),0)/cands.length));
+}
+
+// Final per-channel delay set: gross peak alignment (everything -> the latest
+// arriver) + phase refinement on the crossover pairs, renormalised so the most-
+// advanced channel sits at 0 ms (a uniform shift of the whole system is
+// inaudible). readAfpxDelays() (defined above, dynamic over CH_NAMES) recovers
+// PHYSICAL arrivals when the user measured with the current tune's delays
+// ACTIVE -- otherwise the new absolute delays would double-correct.
+function computeTimeAlignDelays(){
+  const R=ST.taResults;
+  const measured=TA_MEASURE().filter(on=>R[on]&&typeof R[on].relMs==='number');
+  if(!measured.length) return null;
+  const old=readAfpxDelays();
+  const compensate = ST.taDelayBasis!=='zeroed';
+  const oldRef = (compensate && old[ST.taRef]) ? old[ST.taRef].delayMs : 0;
+  const physRel={};
+  measured.forEach(on=>{
+    const oldOn = (compensate && old[on]) ? old[on].delayMs : 0;
+    physRel[on] = R[on].relMs - (oldOn - oldRef);
+  });
+  const maxRel=Math.max(...measured.map(on=>physRel[on]));
+  const out={};
+  measured.forEach(on=>{ out[on]={gross:maxRel-physRel[on], adj:0, polarity:'normal',
+    relMs:R[on].relMs, physRelMs:physRel[on], oldDelayMs:(old[on]?old[on].delayMs:0),
+    anchor:null, fxo:null, sumGainDb:null, coherence:null}; });
+  TA_REFINE.forEach(p=>{
+    if(out[p.adj]===undefined || out[p.anchor]===undefined) return;
+    const pa=ST.phaseAlign[p.adj+'>'+p.anchor];
+    if(!pa) return;
+    if ((pa.coherence||0) > 0.25) {
+      out[p.adj].adj += pa.delayMs;
+      out[p.adj].polarity = pa.invert?'inverted':'normal';
+    }
+    out[p.adj].anchor = p.anchor; out[p.adj].fxo = pa.fxo;
+    out[p.adj].sumGainDb = pa.sumGainDb; out[p.adj].coherence = pa.coherence;
+  });
+  const finals={};
+  measured.forEach(on=> finals[on]=out[on].gross+out[on].adj);
+  const minF=Math.min(...Object.values(finals));
+  measured.forEach(on=>{ out[on].finalMs=Math.max(0,finals[on]-minF); out[on].samples=taMsToSamples(out[on].finalMs); });
+  return {map:out, measured, ref:ST.taRef};
+}
+
+// Capture one driver against the reference chirp. The reference driver is fed only
+// from optical R (carries the chirp); every test driver from optical L (sweep).
+async function measureTimeAlign(on){
+  if(!ST.connected){ toast('Connect to the bridge first','err'); return; }
+  if(!activeCal('still')){ toast('Load your 0° (mounted) UMIK-1 cal file first (Setup step)','err'); return; }
+  if(ST.inDevice==null||ST.outDevice==null){ toast('Pick input (UMIK-1) and output (optical→DSP) devices on the Setup step first','err'); return; }
+  const sb=safeSweepBand(on);
+  if(sb.noHpTweeter){
+    const go=window.confirm(`${CH_NAMES[on]}: no high-pass crossover found in the loaded .afpx.\n\nThe sweep will be band-limited to ${sb.lo}–${sb.hi} Hz, but confirm the tweeter's crossover in PC-Tool first.\n\nMeasure anyway?`);
+    if(!go) return;
+  }
+  const isRef = on===ST.taRef;
+  const lf = CH_ROLE[on]==='sub' || CH_ROLE[on]==='rear';
+  const setP=msg=>{ const el=document.getElementById('taRowStatus'+on); if(el) el.textContent=msg||''; const t=document.getElementById('taProgress'); if(t) t.textContent=msg||''; };
+  return withEqLock(async()=>{
+    setP(isRef?`${CH_NAMES[on]}: measuring reference…`:`${CH_NAMES[on]}: measuring… (solo this driver; keep ${CH_NAMES[ST.taRef]} unmuted)`);
+    try{
+      const body={ fs:ST.fs||48000, outDevice:ST.outDevice, inDevice:ST.inDevice,
+        refChannel:1, testChannel:isRef?1:0, f1:sb.lo, f2:sb.hi, sweepDur:1.5,
+        gain:ST.sweepGain??0.5, cal: calPayload('still'),
+        exclusive: !!ST.exclusive, repeats: lf?7:4, spreadWarnMs: lf?1.5:0.4 };
+      const r=await bridge('/sd/measure-timealign',{method:'POST',body:JSON.stringify(body)});
+      const d=await r.json().catch(()=>null);
+      if(!r.ok||d?.error||typeof d?.relMs!=='number'){ setP(''); toast(`${CH_NAMES[on]} time-align failed — ${errStr(d?.error||('HTTP '+r.status))}`,'err'); return; }
+      ST.taResults[on]={ relMs:d.relMs, relSamples:d.relSamples, polarity:d.polarity,
+        irB64:d.irB64, irLen:d.irLen, irPeak:d.irPeak, irFs:(d.meta&&d.meta.fs)||48000,
+        chirpSharpness:d.chirpSharpness, confidence:d.confidence||'high',
+        driftPpm:d.driftPpm, directToReflectDb:d.directToReflectDb, onsetSpreadMs:d.onsetSpreadMs,
+        repeats:d.repeats, repeatSpreadMs:d.repeatSpreadMs,
+        warnings:(d.warnings||[]), capturedAt:Date.now() };
+      Object.keys(ST.phaseAlign).forEach(k=>{ const [a,b]=k.split('>').map(Number); if(a===on||b===on) delete ST.phaseAlign[k]; });
+      saveSession(); setP('');
+      const warn=(d.warnings&&d.warnings[0])||'';
+      const lvl = d.confidence==='low'?'err':(d.confidence==='medium'||warn)?'warn':'ok';
+      const cf = d.confidence==='low'?' — LOW confidence, re-measure recommended':d.confidence==='medium'?' — medium confidence':'';
+      const spreadTxt = (d.repeats>1)?` · ±${(d.repeatSpreadMs||0).toFixed(2)} ms / ${d.repeats}`:'';
+      toast(`${CH_NAMES[on]}: ${isRef?'reference set, ':''}arrival ${d.relMs>=0?'+':''}${d.relMs.toFixed(2)} ms${isRef?'':` vs ${CH_NAMES[ST.taRef]}`}${spreadTxt}${cf}${warn?' — '+warn:''}`, lvl);
+      renderStep(ST.currentStep);
+    }catch(e){ setP(''); toast('Error: '+e.message,'err'); }
+  });
+}
+
+// Phase-align an adjustee driver to its anchor at the crossover. searchMs is scaled
+// to the crossover: a narrow search up high (so 1/f phase-wrap aliases stay out of
+// range), wider down low. Gross arrival is already removed (each IR is placed at
+// its relSamples), so the residual to find here is sub-period.
+async function runPhaseAlign(adj, anchor){
+  const A=ST.taResults[anchor], B=ST.taResults[adj];
+  if(!A||!B){ toast('Measure both drivers in this pair first','err'); return; }
+  const fxo=taCrossover(adj,anchor) || (TA_REFINE.find(p=>p.adj===adj&&p.anchor===anchor)?.def) || 1000;
+  const searchMs=Math.min(3.0, Math.max(0.08, 450/fxo));
+  const setP=msg=>{ const t=document.getElementById('taProgress'); if(t) t.textContent=msg||''; };
+  setP(`Phase-aligning ${CH_NAMES[adj]} ↔ ${CH_NAMES[anchor]} at ${fmtHz(fxo)}…`);
   try{
-    const doc = new DOMParser().parseFromString(ST.xml,'text/xml');
-    let applied=0;
-    chans.forEach(on=>{
-      const oc = doc.querySelector(`OC[ON="${on}"]`);
-      const t = oc?.querySelector('T');
-      if(!t) return;
-      const delayMs = (maxDist - dists[on]) / SPEED_OF_SOUND_CM_PER_MS;
-      t.setAttribute('T', String(Math.round(delayMs*100)));
-      applied++;
+    const body={ fs:A.irFs||48000, fxo, bandOct:1.0, searchMs,
+      a:{irB64:A.irB64, irLen:A.irLen, irPeak:A.irPeak, relSamples:A.relSamples},
+      b:{irB64:B.irB64, irLen:B.irLen, irPeak:B.irPeak, relSamples:B.relSamples} };
+    const r=await bridge('/sd/phase-align',{method:'POST',body:JSON.stringify(body)});
+    const d=await r.json().catch(()=>null);
+    setP('');
+    if(!r.ok||d?.error||typeof d?.delayMs!=='number'){ toast('Phase-align failed — '+errStr(d?.error||('HTTP '+r.status)),'err'); return; }
+    ST.phaseAlign[adj+'>'+anchor]={ delayMs:d.delayMs, invert:d.invert, sumGainDb:d.sumGainDb, coherence:d.coherence, fxo,
+      scoreMargin:d.scoreMargin, plateauWidthMs:d.plateauWidthMs,
+      normalPolarityScore:d.normalPolarityScore, invertedPolarityScore:d.invertedPolarityScore };
+    saveSession(); renderStep(ST.currentStep);
+    const ambig = (typeof d.scoreMargin==='number' && d.scoreMargin<0.08) || (typeof d.plateauWidthMs==='number' && d.plateauWidthMs>0.5*(1000/fxo));
+    const ambTxt = ambig?' · result is ambiguous, verify this pair by ear' : '';
+    toast(`${CH_NAMES[adj]} ↔ ${CH_NAMES[anchor]} @ ${fmtHz(fxo)}: ${d.invert?'flip polarity, ':''}${d.delayMs>=0?'+':''}${d.delayMs.toFixed(2)} ms → +${d.sumGainDb.toFixed(1)} dB at the crossover${ambTxt}`, ambig?'warn':'ok');
+  }catch(e){ setP(''); toast('Error: '+e.message,'err'); }
+}
+
+async function rephaseAllPairs(){
+  const pairs = TA_REFINE.filter(p => ST.taResults[p.adj] && ST.taResults[p.anchor]);
+  if(!pairs.length){ toast('Measure the relevant drivers first','warn'); return; }
+  for(const p of pairs){ await runPhaseAlign(p.adj, p.anchor); await new Promise(r=>setTimeout(r,200)); }
+  renderStep(ST.currentStep);
+}
+
+// Write the computed delays + polarity into the loaded .afpx. Delay attr <T T> is
+// in DSP samples (round(ms*96)); polarity = OC IS/CINV + <T PM> (1 normal / 4 inv).
+// A second sub output (SUB_CHANNELS[1], if the channel map defines one) mirrors
+// the first sub's delay/polarity rather than being measured directly.
+function applyTimeAlignToXml(){
+  if(!ST.xml){ toast('Load an .afpx first (Setup step)','err'); return; }
+  const comp=computeTimeAlignDelays();
+  if(!comp){ toast('Measure at least one driver first','err'); return; }
+  try{
+    const doc=new DOMParser().parseFromString(ST.xml,'text/xml');
+    const writePolDelay=(oc,samples,inv)=>{
+      const t=oc.querySelector('T');
+      if(t){ t.setAttribute('T', String(samples)); t.setAttribute('PM', inv?'4':'1'); }
+      oc.setAttribute('IS', inv?'1':'0'); oc.setAttribute('CINV', inv?'1':'0');
+      return !!t;
+    };
+    let written=0; const noT=[];
+    comp.measured.forEach(on=>{
+      const m=comp.map[on]; const oc=doc.querySelector(`OC[ON="${on}"]`); if(!oc) return;
+      if(writePolDelay(oc, m.samples, m.polarity==='inverted')) written++; else noT.push(CH_NAMES[on]);
     });
+    if(SUB_CHANNELS.length>=2 && comp.map[SUB_CHANNELS[0]]){
+      const ocB=doc.querySelector(`OC[ON="${SUB_CHANNELS[1]}"]`); const m=comp.map[SUB_CHANNELS[0]];
+      if(ocB) writePolDelay(ocB, m.samples, m.polarity==='inverted');
+    }
     commitXml(doc);
     ST.taApplied = true;
-    saveSession();
-    renderRail();
-    renderStep(ST.currentStep);
-    toast(`Wrote delays to ${applied} channels — verify against PC-Tool's Time/Distance tab before listening`,'ok');
-  }catch(e){ toast('Time alignment failed: '+e.message,'err'); }
+    ST.stepState['timealign'].status='done';
+    saveSession(); renderStep(ST.currentStep); renderRail();
+    toast(`Time alignment written to ${written} channel${written!==1?'s':''}${noT.length?` (no delay slot in .afpx for ${noT.join(', ')})`:''}. Export .afpx to save.`, written?'ok':'warn');
+  }catch(e){ toast('XML write error: '+e.message,'err'); }
 }
-function setTaDistance(on, val){
-  const n = parseFloat(val);
-  if(val===''||isNaN(n)) delete ST.taDistances[on];
-  else ST.taDistances[on]=n;
-  saveSession();
-  renderTimeAlignStep();
+
+function setTaRef(on){
+  ST.taRef=Number(on); ST.taResults={}; ST.phaseAlign={};
+  ST.stepState['timealign'].status='pending'; ST.taApplied=false;
+  saveSession(); renderStep(ST.currentStep);
+  toast(`Reference driver: ${CH_NAMES[ST.taRef]} — re-measure all drivers`,'tip');
 }
-function clearTimeAlignment(){
-  if(!confirm('Clear all entered distances? This does not undo delays already written to the .afpx.')) return;
-  ST.taDistances={};
-  ST.taApplied=false;
-  saveSession();
-  renderTimeAlignStep();
+function clearTimeAlign(){
+  if(!window.confirm('Clear all time-alignment measurements and phase-align results?')) return;
+  ST.taResults={}; ST.phaseAlign={}; ST.stepState['timealign'].status='pending'; ST.taApplied=false;
+  saveSession(); renderStep(ST.currentStep); renderRail();
 }
+
+// Guided automatic TA. Measures reference + drivers (hold mic still), runs phase at XOs.
+async function guidedTimeAlign(){
+  const ref = ST.taRef;
+  toast(`Guided TA — reference ${CH_NAMES[ref]}. Hold mic STILL.`, 'ok');
+  await new Promise(r=>setTimeout(r,250));
+  await measureTimeAlign(ref);
+  for(const on of TA_MEASURE().filter(o => o !== ref)){
+    toast(`Solo ${CH_NAMES[on]} (ref stays unmuted).`, 'warn');
+    await new Promise(r=>setTimeout(r,200));
+    await measureTimeAlign(on);
+  }
+  for(const p of TA_REFINE){
+    if(ST.taResults[p.adj] && ST.taResults[p.anchor]){
+      try { await runPhaseAlign(p.adj, p.anchor); } catch(_){}
+    }
+  }
+  toast('TA + phase done. Use Write button below.', 'ok');
+  renderStep(ST.currentStep);
+}
+
 function renderTimeAlignStep(){
-  const dists = ST.taDistances||{};
-  const chans = taChannels();
-  const allEntered = chans.length>0 && chans.every(on=>dists[on]!=null && !isNaN(dists[on]));
-  const maxDist = allEntered ? Math.max(...chans.map(on=>dists[on])) : null;
+  const refOk = ST.connected && activeCal('still') && ST.inDevice!=null && ST.outDevice!=null;
+  const comp = computeTimeAlignDelays();
+  const measureList = TA_MEASURE();
 
-  // Group rows by role (dynamic -- works for any channel map, not just the
-  // stock 8-channel tweeter/midbass/rear/sub layout).
-  const roleOrder=['tweeter','midbass','rear','sub'];
-  const roleLabel={tweeter:'Tweeters', midbass:'Midbass', rear:'Rear fill', sub:'Subwoofer(s)'};
-  const seenRoles=[...new Set(chans.map(on=>CH_ROLE[on]||'other'))];
-  const groups = roleOrder.filter(r=>seenRoles.includes(r)).concat(seenRoles.filter(r=>!roleOrder.includes(r)))
-    .map(role=>({label:roleLabel[role]||role, ons:chans.filter(on=>(CH_ROLE[on]||'other')===role)}));
-
-  const rows = groups.map(g=>`
-  <div style="margin-bottom:6px">
-    <div style="font-family:'IBM Plex Mono';font-size:9px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink3);margin:10px 0 4px">${g.label}</div>
-    ${g.ons.map(on=>{
-      const d = dists[on];
-      const curMs = readCurrentDelayMs(on);
-      const newMs = (allEntered && d!=null) ? (maxDist-d)/SPEED_OF_SOUND_CM_PER_MS : null;
-      return `<div style="display:grid;grid-template-columns:140px 1fr 100px 100px;gap:10px;align-items:center;padding:5px 0;border-bottom:1px solid var(--line)">
-      <div style="font-family:'IBM Plex Mono';font-size:11px;color:var(--ink2)">${CH_NAMES[on]}<br><span style="color:var(--ink3);font-size:9px">${AMP_NAMES[on]||''}</span></div>
-      <input type="number" step="0.5" min="0" placeholder="distance (cm)" value="${d!=null?d:''}"
-        oninput="setTaDistance(${on},this.value)"
-        style="width:100%;font-family:'IBM Plex Mono';font-size:11px;background:var(--bg2);border:1px solid var(--line);border-radius:5px;padding:6px 8px;color:var(--ink1)">
-      <div style="font-family:'IBM Plex Mono';font-size:10px;color:var(--ink3)">now: ${curMs!=null?curMs.toFixed(2)+' ms':'—'}</div>
-      <div style="font-family:'IBM Plex Mono';font-size:10px;color:${newMs!=null?'var(--grn)':'var(--ink3)'}">${newMs!=null?'→ '+newMs.toFixed(2)+' ms':'—'}</div>
+  const driverRows = measureList.map(on=>{
+    const r=ST.taResults[on]; const isRef=on===ST.taRef;
+    const done=r&&typeof r.relMs==='number';
+    const arrTxt = done ? `${r.relMs>=0?'+':''}${r.relMs.toFixed(1)} ms` : '—';
+    const spreadTxt = done && r.repeats>1 ? ` <span style="color:${(r.repeatSpreadMs||0) > (CH_ROLE[on]==='sub'||CH_ROLE[on]==='rear'?1.5:0.4) ? 'var(--amber)':'var(--ink3)'}">±${(r.repeatSpreadMs||0).toFixed(2)} ms / ${r.repeats}</span>` : '';
+    const sub = done ? `arrival ${arrTxt}${isRef?' (ref)':' vs ref'}${spreadTxt} · pol ${r.polarity}` : (isRef?'ref (chirp)':'—');
+    return `<div style="display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid var(--line)">
+      <div style="flex:1;font-family:'IBM Plex Mono';font-size:11px">
+        <b>${CH_NAMES[on]}</b> ${isRef?'<span style="color:var(--amber)">REF</span>':''} — ${sub}
+      </div>
+      <button class="btn sm ${done?'':'prim'}" ${refOk?'':'disabled'} onclick="measureTimeAlign(${on})">${done?'Re':'Measure'}</button>
     </div>`;
-    }).join('')}
-  </div>`).join('');
+  }).join('');
+
+  const phaseRows = TA_REFINE.map(p=>{
+    const haveBoth = ST.taResults[p.adj] && ST.taResults[p.anchor];
+    const fxo = taCrossover(p.adj,p.anchor) || p.def;
+    const pa = ST.phaseAlign[p.adj+'>'+p.anchor];
+    let res='';
+    if(pa){
+      const cohPct=Math.round((pa.coherence||0)*100);
+      const cohCol = cohPct>=85?'var(--grn)':cohPct>=65?'var(--amber)':'var(--red)';
+      const ambig = (pa.scoreMargin!=null && pa.scoreMargin<0.08) || (pa.plateauWidthMs!=null && pa.plateauWidthMs>0.5*(1000/fxo));
+      const polEv = (pa.normalPolarityScore!=null && pa.invertedPolarityScore!=null)
+        ? ` (normal ${pa.normalPolarityScore.toFixed(2)} vs inverted ${pa.invertedPolarityScore.toFixed(2)})` : '';
+      res=`<div style="font-family:'IBM Plex Mono';font-size:11px;color:var(--ink2);margin-top:3px">
+        ${pa.invert?'<span style="color:var(--amber)">DSP polarity inverted</span> + ':''}${pa.delayMs>=0?'+':''}${pa.delayMs.toFixed(2)} ms →
+        <span style="color:var(--grn)">+${pa.sumGainDb.toFixed(1)} dB</span> summation ·
+        <span style="color:${cohCol}">${cohPct}% phase coherence</span>
+        ${pa.invert?`<span style="color:var(--ink3)">${polEv} — best acoustic summation, not necessarily reversed wiring</span>`:''}
+        ${ambig?`<div style="color:var(--amber)">⚠ ambiguous result (flat optimum / small polarity margin) — verify this pair by ear; common for low sub crossovers</div>`:''}</div>`;
+    }
+    return `<div style="padding:7px 0;border-bottom:1px solid var(--line)">
+      <div style="display:flex;align-items:center;gap:10px">
+        <div style="flex:1"><div style="font-weight:600">${p.label}</div>
+          <div style="font-family:'IBM Plex Mono';font-size:11px;color:var(--ink3)">crossover ≈ ${fmtHz(fxo)}${haveBoth?'':' · measure both drivers first'}</div></div>
+        <button class="btn ${pa?'':'prim'}" ${haveBoth?'':'disabled'} onclick="runPhaseAlign(${p.adj},${p.anchor})">${pa?'Re-run':'Phase-align'}</button>
+      </div>${res}</div>`;
+  }).join('');
+
+  let resultTable='';
+  if(comp){
+    const compensating = ST.taDelayBasis!=='zeroed';
+    const anyOld = comp.measured.some(on=>Math.abs(comp.map[on].oldDelayMs||0)>0.005);
+    const showOld = compensating && anyOld;
+    const rows=comp.measured.map(on=>{
+      const m=comp.map[on];
+      const srcTxt = m.anchor!=null ? `peak + phase @ ${fmtHz(m.fxo)}` : 'peak';
+      const oldCol = showOld ? `<td style="padding:4px 10px;font-family:'IBM Plex Mono';text-align:right;color:var(--ink3)">${(m.oldDelayMs||0).toFixed(2)} ms</td>` : '';
+      return `<tr>
+        <td style="padding:4px 10px 4px 0">${CH_NAMES[on]}</td>
+        ${oldCol}
+        <td style="padding:4px 10px;font-family:'IBM Plex Mono';text-align:right">${m.finalMs.toFixed(2)} ms</td>
+        <td style="padding:4px 10px;font-family:'IBM Plex Mono';text-align:right;color:var(--ink3)">${m.samples} smp</td>
+        <td style="padding:4px 10px;color:${m.polarity==='inverted'?'var(--amber)':'var(--ink2)'}">${m.polarity}</td>
+        <td style="padding:4px 0;font-family:'IBM Plex Mono';font-size:11px;color:var(--ink3)">${srcTxt}</td>
+      </tr>`;
+    }).join('');
+    const oldHdr = showOld ? `<th style="text-align:right;padding:0 10px 4px">Old delay</th>` : '';
+    const subNote = SUB_CHANNELS.length>=2 ? ` ${CH_NAMES[SUB_CHANNELS[0]]} is mirrored to ${CH_NAMES[SUB_CHANNELS[1]]}.` : '';
+    resultTable=`<table style="width:100%;border-collapse:collapse;font-size:13px;margin-top:6px">
+      <thead><tr style="color:var(--ink3);font-size:11px;font-family:'IBM Plex Mono';text-align:left">
+        <th style="padding:0 10px 4px 0">Channel</th>${oldHdr}<th style="text-align:right;padding:0 10px 4px">New delay</th>
+        <th style="text-align:right;padding:0 10px 4px">Samples</th><th style="padding:0 10px 4px">Polarity</th><th style="padding:0 0 4px">From</th>
+      </tr></thead><tbody>${rows}</tbody></table>
+      <div style="font-family:'IBM Plex Mono';font-size:11px;color:var(--ink3);margin-top:6px">Delays are renormalised so the most-distant driver = 0 ms (a uniform shift is inaudible).${subNote}${showOld?' Old delays were subtracted to recover physical arrivals (basis: delays active).':''}</div>`;
+  }
+
+  const refOpts = measureList.filter(on=>CH_ROLE[on]==='tweeter'||CH_ROLE[on]==='rear')
+    .map(on=>`<option value="${on}" ${on===ST.taRef?'selected':''}>${CH_NAMES[on]}</option>`).join('');
 
   document.getElementById('stepBody').innerHTML=`
-<div class="step-main" style="max-width:900px">
+<div class="step-main">
 
   <div class="inst-card" style="margin-bottom:12px">
-    <div class="inst-hdr"><div class="inst-num">📐</div><div class="inst-title-txt">How to use time alignment</div></div>
+    <div class="inst-hdr"><div class="inst-num">📐</div><div class="inst-title-txt">How to run time alignment</div></div>
     <div class="inst-body">
       <div class="indent">
-        <b>1. Sit in your normal driving position</b> and find the centre of your head/ear position — this is your reference point for every measurement below.<br>
-        <b>2. Measure the straight-line distance</b> from each driver's cone (or dome, for a tweeter) to that point, in centimetres. A cloth tape measure or a piece of string laid along the path works fine — you want a straight line through the air, not along the dash/door panel.<br>
-        <b>3. Enter each distance</b> in the table below. Don't have a driver measured yet? Leave it blank — the app tells you what's missing.<br>
-        <b>4. Once every channel has a number</b>, the app finds the <em>farthest</em> driver (usually a rear or a distant tweeter) and treats it as the 0 ms reference. Every closer driver gets delayed by exactly the time sound takes to cover the difference, so all drivers' output arrives at your ear at the same instant.<br>
-        <b>5. Click "Apply time alignment to .afpx"</b> — this writes the computed delay into each channel's delay slot. Nothing is sent to the DSP directly; you still need to <b>Export .afpx</b> and reload it in PC-Tool.<br>
-        <b>6. Verify in PC-Tool</b> before listening at volume: open the Time/Distance tab and confirm the delay values shown there look sane for your car's geometry. This app infers the raw file's delay units from analysis, not official documentation — a sanity check costs nothing and catches a bad write before it reaches your ears.
-      </div>
-      <div class="indent" style="margin-top:8px;color:var(--amber)">
-        This is a straight geometric calculation, not an acoustic measurement — no microphone, no capture, nothing that can be "noisy" or non-repeatable. Its accuracy is only as good as your tape measure and how precisely you can find your own ear position, which is usually good enough to get very close, with fine adjustment by ear or with PC-Tool's own tools after.
+        <b>What this needs:</b> a laptop feeding a real DSP input (optical or AUX), not just the measurement mic. If you can't wire that up, skip this step and use PC-Tool's own Distance/ATM tool instead — this feature can't run without it.<br><br>
+        <b>Why it's better than ATM:</b> a fixed reference driver plays a short chirp on <em>every</em> capture while the driver you're testing plays a sweep — both from the same output device, captured together in one recording. The time difference between them cancels out play/record latency and clock offset, giving real relative arrival times AND letting the app align <em>phase</em> at each crossover handoff (something distance/ATM measurement can't do at all).<br><br>
+        <b>Routing reality — read this before you start:</b> the reference chirp is emitted on optical/AUX <b>channel R</b>, and the test sweep on <b>channel L</b>. If your DSP feeds each side of the car from the matching optical channel (L→left-side drivers, R→right-side drivers — check your PC-Tool Digital Routing screen), you can only reach drivers on those two sides directly. To measure every driver: pick a reference driver fed from R (the dropdown below only offers valid channels), then in PC-Tool temporarily route <em>every other driver</em> to L as well, muting down to exactly two unmuted drivers (the reference + whichever you're testing) for each capture. Reload your normal routing when you're done — the physical arrival times you measure don't depend on which routing was active, so they stay valid.<br><br>
+        <b>Procedure:</b> 1) Set devices + load your mic cal on the EQ step. 2) Pick a reference driver below (fed from R). 3) Click <b>Guided: Measure + phase all</b> — it walks you through soloing each driver, measures the reference automatically first, then each other driver, then runs phase-align on every crossover pair it can. Hold the mic still and don't touch the volume during a capture. 4) Review the Result table, then <b>Write delays + polarity to .afpx</b> and export.<br><br>
+        <b>Repeatability:</b> each capture actually runs several times internally (more for sub/rear, since low frequencies are the hardest to time precisely) and combines them by median — the row shows the spread (±X ms) so you can see how consistent it was. A wide spread on the sub is common; trust its crossover phase-align result over the raw arrival number if the two disagree.
       </div>
     </div>
   </div>
 
-  <div class="ref-banner">
-    <strong>How it works:</strong> The farthest driver becomes the 0 ms reference; every other channel gets delayed by its distance shortfall ÷ speed of sound (${SPEED_OF_SOUND_CM_PER_MS} cm/ms), so all channels arrive together.<br>
-    <strong>Order:</strong> this step runs after EQ — EQ shifts each driver's own phase response, so time-aligning afterwards (or re-checking it after EQ, if you did it earlier) gives the truest picture of what actually reaches your ear.<br>
-    <strong>⚠ Field mapping confidence:</strong> the delay value is written to the <code>&lt;T P PM T&gt;</code> element next to each channel's <code>&lt;Vol&gt;</code>, inferred from file analysis (units ≈ 0.01 ms). Confirm against PC-Tool's Time/Distance tab after exporting.
+  <div id="taProgress" style="font-family:'IBM Plex Mono';font-size:11px;color:var(--amber);min-height:1em;margin-bottom:6px"></div>
+
+  <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+    <button class="btn prim" onclick="guidedTimeAlign()" ${refOk?'':'disabled'}>Guided: Measure + phase all</button>
+    <button class="btn sm" onclick="clearTimeAlign()" ${Object.keys(ST.taResults||{}).length?'':'disabled'}>Clear</button>
+    <span style="margin-left:auto;font-size:10px;color:var(--ink3)">Hold mic still • ref unmuted • solo test driver</span>
   </div>
 
-  <div class="inst-card" style="margin-bottom:12px">
-    <div class="inst-hdr"><div class="inst-num">📏</div><div class="inst-title-txt">Distance to ear, per driver (cm)</div></div>
-    <div class="inst-body">
-      ${chans.length ? rows : '<div class="note warn">No channels in the current channel map — check Setup → Channel mapping.</div>'}
+  <div style="font-family:'IBM Plex Mono';font-size:9px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink3);margin-bottom:4px">Gross timing (reference chirp)</div>
+  <div style="border:1px solid var(--line);border-radius:4px;padding:4px 8px;margin-bottom:10px">
+    ${driverRows}
+    <div style="margin-top:4px;font-size:10px">
+      Ref driver: <select onchange="setTaRef(this.value)" style="font-size:10px">${refOpts}</select>
+      <button class="btn sm" onclick="measureTimeAlign(ST.taRef)" style="margin-left:4px">Re-measure ref</button>
     </div>
   </div>
 
-  ${allEntered ? `
-  <div class="note tip" style="margin-top:4px">
-    All ${chans.length} distances entered. <strong>Apply</strong> writes the computed delays into the .afpx, then export and continue.
+  <div style="font-family:'IBM Plex Mono';font-size:9px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink3);margin-bottom:4px">Phase at crossovers</div>
+  <div style="border:1px solid var(--line);border-radius:4px;padding:4px 8px;margin-bottom:10px;font-size:11px">
+    ${phaseRows || '<span style="color:var(--ink3)">Measure drivers first</span>'}
   </div>
-  <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
-    <button class="btn grn" onclick="applyTimeAlignment()">Apply time alignment to .afpx</button>
-    <button class="btn prim" onclick="exportAfpx()">Export .afpx</button>
-    <button class="btn" onclick="nextStep()">Continue →</button>
-    <button class="btn" onclick="clearTimeAlignment()">Clear distances</button>
-  </div>` : `
-  <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
-    <button class="btn" onclick="nextStep()">Skip time alignment →</button>
-    ${chans.length && Object.keys(dists).length ? '<button class="btn" onclick="clearTimeAlignment()">Clear distances</button>' : ''}
-  </div>`}
+
+  <div style="font-family:'IBM Plex Mono';font-size:9px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink3);margin-bottom:4px">Result</div>
+  <div style="border:1px solid var(--line);border-radius:4px;padding:6px 8px;margin-bottom:8px">
+    ${comp ? resultTable : '<span style="color:var(--ink3)">Run guided or measure above.</span>'}
+    <div class="inst-actions" style="margin-top:6px">
+      <button class="btn" onclick="clearTimeAlign()" ${comp?'':'disabled'}>Clear</button>
+      <button class="btn prim" onclick="applyTimeAlignToXml()" ${comp&&ST.xml?'':'disabled'}>Write delays + polarity to .afpx</button>
+      <button class="btn" onclick="nextStep()">Skip / continue →</button>
+    </div>
+  </div>
 </div>`;
 }
 

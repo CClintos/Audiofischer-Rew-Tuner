@@ -587,6 +587,67 @@ def sd_measure_mmm():
     except Exception as e:
         return jsonify({'error': f'MMM measurement failed: {e}'}), 500
 
+@app.route('/sd/measure-timealign', methods=['POST'])
+def sd_measure_timealign():
+    """
+    Acoustic-timing-reference capture for TIME ALIGNMENT (USB mic, no loopback).
+    Emits a fixed reference chirp on one output channel + a band-limited sweep on
+    the other (sample-locked, same device), records the UMIK, and returns the
+    driver-under-test's arrival RELATIVE to the reference driver (common latency +
+    clock offset cancelled), its polarity, and a windowed IR (base64 float32) for
+    later phase alignment. See sd_measure.measure_time_align.
+
+    Body: {fs, outDevice, inDevice, refChannel, testChannel, f1, f2, sweepDur,
+           gain, cal, gap, exclusive, repeats, spreadWarnMs}
+    """
+    if sd_measure is None:
+        return jsonify({'error': f'sd_measure not importable: {_SD_IMPORT_ERR}'}), 500
+    b = request.get_json() or {}
+    cal = b.get('cal')
+    try:
+        res = sd_measure.measure_time_align(
+            fs=b.get('fs', 48000),
+            out_device=b.get('outDevice'), in_device=b.get('inDevice'),
+            ref_channel=b.get('refChannel', 1), test_channel=b.get('testChannel', 0),
+            f1=b.get('f1', 200), f2=b.get('f2', 20000),
+            sweep_dur=b.get('sweepDur', 1.5), gain=b.get('gain', 0.5), cal=cal,
+            gap=b.get('gap', 0.10), exclusive=bool(b.get('exclusive', False)),
+            repeats=int(b.get('repeats', 1)), spread_warn_ms=float(b.get('spreadWarnMs', 0.5)))
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({'error': f'time-align measurement failed: {e}'}), 500
+
+
+@app.route('/sd/phase-align', methods=['POST'])
+def sd_phase_align():
+    """
+    Given two windowed IRs (base64 float32) captured against the SAME timing
+    reference, find the delay (ms) to add to B and the polarity for B that best
+    align their phase at a crossover frequency — the integration ATM can't do.
+
+    Body: {fs, fxo, bandOct, searchMs,
+           a: {irB64, irLen, irPeak, relSamples},
+           b: {irB64, irLen, irPeak, relSamples}}
+    """
+    if sd_measure is None:
+        return jsonify({'error': f'sd_measure not importable: {_SD_IMPORT_ERR}'}), 500
+    import numpy as np
+    b = request.get_json() or {}
+    try:
+        def _ir(side):
+            raw = base64.b64decode(side['irB64'])
+            return np.frombuffer(raw, dtype='>f4').astype(np.float64)
+        A, B = b.get('a', {}), b.get('b', {})
+        res = sd_measure.phase_align_irs(
+            _ir(A), int(A.get('irPeak', 0)), float(A.get('relSamples', 0)),
+            _ir(B), int(B.get('irPeak', 0)), float(B.get('relSamples', 0)),
+            fs=int(b.get('fs', 48000)), fxo=float(b.get('fxo', 80)),
+            band_oct=float(b.get('bandOct', 1.0)), search_ms=float(b.get('searchMs', 3.0)))
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({'error': f'phase-align failed: {e}'}), 500
+
+
 @app.route('/sd/export-pink', methods=['POST'])
 def sd_export_pink():
     """
