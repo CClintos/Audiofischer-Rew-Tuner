@@ -1373,7 +1373,7 @@ function renderSetupStep(){
         <button class="btn sm" onclick="resetToDefaultTarget()">Reset built-in</button>
       </div>
       <div class="inst-actions" style="padding:0;border:none;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-        <input type="text" id="tcPath" value="${(ST.targetPath||'').replace(/"/g,'&quot;')}" placeholder="C:\\Users\\Adroit\\Downloads\\YourTargetCurve.txt" spellcheck="false"
+        <input type="text" id="tcPath" value="${(ST.targetPath||'').replace(/"/g,'&quot;')}" placeholder="C:\\Users\\YourName\\Downloads\\YourTargetCurve.txt" spellcheck="false"
           oninput="ST.targetPath=this.value.trim();saveSession();"
           style="flex:1;min-width:280px;background:var(--bg2);border:1px solid var(--line);color:var(--ink);border-radius:4px;padding:5px 8px;font-family:var(--mono);font-size:11px">
         <button class="btn" onclick="browseTargetFile()">Browse…</button>
@@ -3515,7 +3515,7 @@ const COMBINED_PAIRS = [
   {id:'frontL', channels:[0,2], label:'Front L: tweeter + midbass', mute:'Front L High + Front L Low', nameHint:'Combo FL', nameTag:'combo fl'},
   {id:'frontR', channels:[1,3], label:'Front R: tweeter + midbass', mute:'Front R High + Front R Low', nameHint:'Combo FR', nameTag:'combo fr'},
   {id:'frontLR', channels:[2,3], label:'Front L + R midbass (imaging)', mute:'Front L Low + Front R Low', band:[300,3000], nameHint:'Combo LR', nameTag:'combo lr'},
-  {id:'subMb', channels:[6,3], label:'Sub + Front R midbass (RHD driver-seat bass integration)', mute:'Subwoofer 1 + Front R Low', band:[40,160], nameHint:'Combo Sub', nameTag:'combo sub',
+  {id:'subMb', channels:[6,3], label:'Sub + Front R midbass (driver-seat bass integration — swap to Front L Low if your driver seat is on the left)', mute:'Subwoofer 1 + Front R Low', band:[40,160], nameHint:'Combo Sub', nameTag:'combo sub',
    phaseHint:' For sub/midbass this is most often a phase/timing issue: try the sub polarity switch, nudge the sub delay, or the HELIX sub phase slider — re-take this sweep after each and keep whichever sums highest at the crossover. Do not EQ a sub/midbass null; you would just burn headroom into a cancellation.'},
 ];
 
